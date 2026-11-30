@@ -746,9 +746,10 @@ fn set_line_comment_fold(
         CommentFold::Folded => addon.folded_comments.insert(key),
         CommentFold::Unfolded => addon.folded_comments.remove(&key),
     };
-    if changed {
-        show_comments(editor, cx);
+    if !changed {
+        return;
     }
+    show_comments(editor, cx);
 }
 
 fn comment_prompt_anchor(editor: &Editor, anchor: Anchor, last_line: u32, cx: &App) -> Anchor {
@@ -866,6 +867,7 @@ fn prompt_store_comment(
         };
         let revision = comment_revision(&comment.text).or(target.revision.as_deref());
         comment.text = with_revision(text.trim(), revision);
+        let line = comment.line;
         let Some(mut original) = original else {
             return if comment.text.is_empty() {
                 Ok(())
@@ -874,6 +876,7 @@ fn prompt_store_comment(
                     .update(cx, |store, cx| store.add_comment(&path, comment, cx))
                     .await
                     .map(drop)
+                    .with_context(|| format!("Add the selected line comment at {path}:{line}"))
             };
         };
         store
@@ -902,6 +905,7 @@ fn prompt_store_comment(
             })
             .await
             .map(drop)
+            .with_context(|| format!("Save the selected line comment at {path}:{line}"))
     })
 }
 

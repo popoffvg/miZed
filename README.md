@@ -104,7 +104,7 @@ miZed saves the default store in `~/Library/Application Support/Zed/line_comment
 ]
 ```
 
-Use the editor or MCP tools for concurrent changes to a store. miZed saves comment sequences when it loads an older store. Preserve those sequences and coordinate direct JSON edits with other writers.
+Use the editor or MCP tools for concurrent changes to a store. miZed saves comment sequences when it loads an older store. If miZed cannot save those sequences, the store opens read-only. Preserve those sequences and coordinate direct JSON edits with other writers.
 
 Open the **Comments** panel. Use **Show stores** to filter comments in the panel and editor. Use **Write to** to choose a store for new comments. Each workspace opens with **All stores** visible and **Write to** set to `default`. Only you can change **Write to**.
 

@@ -9,7 +9,7 @@ use anyhow::Context as _;
 use collections::HashMap;
 use fs::Fs;
 use futures::{StreamExt as _, channel::oneshot};
-use gpui::{App, AppContext as _, Context, Entity, Global, Task, WeakEntity};
+use gpui::{App, AppContext as _, Context, Entity, Global, Task, TaskExt as _, WeakEntity};
 use serde::{Deserialize, Serialize};
 use util::ResultExt as _;
 use workspace::WorkspaceId;
@@ -21,11 +21,24 @@ const STORE_WATCH_LATENCY: Duration = Duration::from_millis(100);
 
 /// Comments in one named workspace store.
 pub struct CommentStore {
+    path: PathBuf,
     files: BTreeMap<String, Vec<LineComment>>,
     last_sequence: Option<u64>,
-    loaded: bool,
+    state: CommentStoreState,
     saves: async_channel::Sender<CommentSave>,
     _watch: Task<()>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommentStoreState {
+    Unavailable,
+    ReadOnly,
+    Ready,
+}
+
+enum CommentStoreContents {
+    ReadOnly(StoreFile),
+    Ready(StoreFile),
 }
 
 struct CommentSave {
@@ -116,24 +129,35 @@ impl StoreFile {
             .with_context(|| format!("Allocate a line comment sequence after {last_sequence}"))
     }
 
-    fn assign_comment_sequences(&mut self) -> anyhow::Result<()> {
-        let sequences = self
-            .files
-            .values()
-            .flatten()
-            .filter_map(|comment| comment.sequence);
-        let latest_sequence = sequences.max();
-        self.last_sequence = self.last_sequence.max(latest_sequence);
-        for (path, comments) in &mut self.files {
+    fn validate_comment_sequences(&self) -> anyhow::Result<Option<u64>> {
+        let mut last_sequence = self.last_sequence;
+        for (path, comments) in &self.files {
             let mut sequences = BTreeSet::new();
+            for comment in comments {
+                let Some(sequence) = comment.sequence else {
+                    continue;
+                };
+                anyhow::ensure!(
+                    sequence > 0,
+                    "Invalid line comment sequence zero at {path}:{}",
+                    comment.line
+                );
+                let distinct = sequences.insert((comment.line, sequence));
+                anyhow::ensure!(
+                    distinct,
+                    "Duplicate line comment sequence {sequence} at {path}:{}",
+                    comment.line
+                );
+                last_sequence = last_sequence.max(Some(sequence));
+            }
+        }
+        Ok(last_sequence)
+    }
+
+    fn assign_comment_sequences(&mut self) -> anyhow::Result<()> {
+        for comments in self.files.values_mut() {
             for comment in comments.iter_mut().rev() {
-                if let Some(sequence) = comment.sequence {
-                    let distinct = sequences.insert((comment.line, sequence));
-                    anyhow::ensure!(
-                        distinct,
-                        "Duplicate line comment sequence {sequence} at {path}:{}",
-                        comment.line
-                    );
+                if comment.sequence.is_some() {
                     continue;
                 }
                 let sequence = Self::next_comment_sequence(self.last_sequence)?;
@@ -206,10 +230,7 @@ impl CommentStore {
                     .await;
                 recreate_folder = result.is_err();
                 store.update(cx, |store, cx| {
-                    store.loaded = store_file.is_some();
-                    if let Some(store_file) = store_file {
-                        store.apply_store_file(store_file);
-                    }
+                    store.apply_store_contents(store_file);
                     cx.notify();
                 });
                 reply.send(result).ok();
@@ -217,9 +238,10 @@ impl CommentStore {
         })
         .detach();
         let store = cx.new(|cx| CommentStore {
+            path: path.clone(),
             files: BTreeMap::new(),
             last_sequence: None,
-            loaded: false,
+            state: CommentStoreState::Unavailable,
             saves,
             _watch: cx.spawn(async move |store, cx| {
                 watch_and_reload_comment_store(store, path, fs, cx).await
@@ -268,7 +290,7 @@ impl CommentStore {
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.loaded
+        self.state != CommentStoreState::Unavailable
     }
 
     pub fn add_comment(
@@ -407,12 +429,23 @@ impl CommentStore {
         )
     }
 
+    fn reload_comments(&mut self, cx: &mut Context<Self>) -> Task<anyhow::Result<()>> {
+        self.save(CommentChange::Reload, |_| Ok(()), cx)
+    }
+
     fn save<T: 'static>(
         &mut self,
         change: CommentChange,
         output: impl FnOnce(CommentSaveResult) -> anyhow::Result<T> + 'static,
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<T>> {
+        if self.state == CommentStoreState::ReadOnly && !matches!(change, CommentChange::Reload) {
+            self.reload_comments(cx).detach_and_log_err(cx);
+            let path = self.path.display();
+            return Task::ready(Err(anyhow::anyhow!(
+                "Save comment IDs in {path} before you edit its comments"
+            )));
+        }
         let (reply, result) = oneshot::channel();
         if self
             .saves
@@ -435,7 +468,16 @@ impl CommentStore {
         })
     }
 
-    fn apply_store_file(&mut self, store: StoreFile) {
+    fn apply_store_contents(&mut self, contents: Option<CommentStoreContents>) {
+        let (store, state) = match contents {
+            Some(CommentStoreContents::Ready(store)) => (store, CommentStoreState::Ready),
+            Some(CommentStoreContents::ReadOnly(store)) => (store, CommentStoreState::ReadOnly),
+            None => {
+                self.state = CommentStoreState::Unavailable;
+                return;
+            }
+        };
+        self.state = state;
         self.last_sequence = self.last_sequence.max(store.last_sequence);
         self.files = store.files;
     }
@@ -447,20 +489,27 @@ async fn save_and_reload_comments(
     change: CommentChange,
     recreate_folder: bool,
     last_sequence: Option<u64>,
-) -> (anyhow::Result<CommentSaveResult>, Option<StoreFile>) {
+) -> (
+    anyhow::Result<CommentSaveResult>,
+    Option<CommentStoreContents>,
+) {
     let reload = matches!(change, CommentChange::Reload);
-    let outcome = write_comment_change(fs, path, change, recreate_folder, last_sequence).await;
-    match outcome {
-        Ok((store, result)) => (Ok(result), Some(store)),
-        Err(error) if reload => (Err(error), None),
-        Err(error) => {
-            let store = write_comment_change(fs, path, CommentChange::Reload, false, last_sequence)
-                .await
-                .log_err()
-                .map(|(store, _)| store);
-            (Err(error), store)
+    let error = match write_comment_change(fs, path, change, recreate_folder, last_sequence).await {
+        Ok((store, result)) => return (Ok(result), Some(CommentStoreContents::Ready(store))),
+        Err(error) => error,
+    };
+    if !reload {
+        let recovered =
+            write_comment_change(fs, path, CommentChange::Reload, false, last_sequence).await;
+        if let Some((store, _)) = recovered.log_err() {
+            return (Err(error), Some(CommentStoreContents::Ready(store)));
         }
     }
+    let contents = load_store(fs, path)
+        .await
+        .log_err()
+        .map(CommentStoreContents::ReadOnly);
+    (Err(error), contents)
 }
 
 async fn write_comment_change(
@@ -617,9 +666,7 @@ async fn watch_and_reload_comment_store(
         fs.create_dir(folder).await.log_err();
         let (mut events, _watcher) = fs.watch(folder, STORE_WATCH_LATENCY).await;
         loop {
-            let Ok(reload) = store.update(cx, |store, cx| {
-                store.save(CommentChange::Reload, |_| Ok(()), cx)
-            }) else {
+            let Ok(reload) = store.update(cx, |store, cx| store.reload_comments(cx)) else {
                 return;
             };
             reload.await.log_err();
@@ -662,7 +709,7 @@ async fn load_store(fs: &dyn Fs, path: &Path) -> anyhow::Result<StoreFile> {
             files: BTreeMap::new(),
         });
     }
-    let store: StoreFile = serde_json::from_str(&text)
+    let mut store: StoreFile = serde_json::from_str(&text)
         .with_context(|| format!("Could not read the line comments in {}", path.display()))?;
     anyhow::ensure!(
         store.version == STORE_VERSION,
@@ -670,6 +717,9 @@ async fn load_store(fs: &dyn Fs, path: &Path) -> anyhow::Result<StoreFile> {
         path.display(),
         store.version
     );
+    store.last_sequence = store
+        .validate_comment_sequences()
+        .with_context(|| format!("Validate line comment sequences in {}", path.display()))?;
     Ok(store)
 }
 
@@ -685,6 +735,37 @@ mod tests {
     use super::*;
     use serde_json::json;
     use util::path;
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn legacy_comments_stay_readable_when_the_store_cannot_save_ids(
+        cx: &gpui::TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        use util::test::TempTree;
+
+        let legacy = json!({
+            "version": STORE_VERSION,
+            "files": { "/main.rs": [{ "line": 1, "text": "Readable" }] }
+        });
+        let tree = TempTree::new(json!({ "store.json": legacy.to_string() }));
+        let path = tree.path().join("store.json");
+        let fs = fs::RealFs::new(None, cx.executor());
+        cx.executor().allow_parking();
+        let permissions = std::fs::metadata(tree.path()).unwrap().permissions();
+        std::fs::set_permissions(tree.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let (result, contents) =
+            save_and_reload_comments(fs.as_ref(), &path, CommentChange::Reload, false, None).await;
+
+        std::fs::set_permissions(tree.path(), permissions).unwrap();
+        assert!(result.is_err());
+        let Some(CommentStoreContents::ReadOnly(store)) = contents else {
+            panic!("The legacy comment store should remain readable");
+        };
+        assert_eq!(store.files["/main.rs"][0].text, "Readable");
+        assert!(store.files["/main.rs"][0].sequence.is_none());
+    }
 
     #[gpui::test]
     async fn a_stale_comment_button_cannot_reopen_the_surviving_comment(
