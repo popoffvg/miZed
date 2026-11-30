@@ -120,6 +120,12 @@ enum CommentPrompt {
     FollowUp,
 }
 
+#[derive(Clone, Copy)]
+enum CommentFold {
+    Folded,
+    Unfolded,
+}
+
 /// The 1-based first and last line that a selection covers. A selection that ends at the
 /// start of a line does not cover that line.
 fn selected_lines(range: Range<Point>) -> (u32, u32) {
@@ -207,7 +213,7 @@ impl editor::Addon for LineCommentAddon {
             if options
                 .visible_comment_stores()
                 .any(|(name, _)| name == store_name)
-                && (!done || !options.hide_done_in_editor)
+                && (!done || options.shows_done_comments())
             {
                 let folded = self.folded_comments.contains(&(
                     store_name.clone(),
@@ -263,13 +269,17 @@ fn register_editor(editor: &mut Editor, cx: &mut Context<Editor>) {
     let handle = cx.weak_entity();
     let fold_subscription = editor.register_action(move |_: &FoldLineComment, _, cx| {
         handle
-            .update(cx, |editor, cx| fold_selected_comment(editor, true, cx))
+            .update(cx, |editor, cx| {
+                fold_selected_comment(editor, CommentFold::Folded, cx)
+            })
             .ok();
     });
     let handle = cx.weak_entity();
     let unfold_subscription = editor.register_action(move |_: &UnfoldLineComment, _, cx| {
         handle
-            .update(cx, |editor, cx| fold_selected_comment(editor, false, cx))
+            .update(cx, |editor, cx| {
+                fold_selected_comment(editor, CommentFold::Unfolded, cx)
+            })
             .ok();
     });
     editor.register_addon(LineCommentAddon {
@@ -372,7 +382,7 @@ fn show_comments(editor: &mut Editor, cx: &mut Context<Editor>) {
         });
         return;
     };
-    let hide_done = options.hide_done_in_editor;
+    let show_done = options.shows_done_comments();
     let workspace = editor
         .workspace()
         .map(|workspace| workspace.downgrade())
@@ -420,7 +430,7 @@ fn show_comments(editor: &mut Editor, cx: &mut Context<Editor>) {
                     .map(move |comment| (name, store, comment))
             })
         {
-            if hide_done && comment.done {
+            if comment.done && !show_done {
                 continue;
             }
             let row = comment.last_line().saturating_sub(1).min(max_row);
@@ -683,7 +693,7 @@ fn find_line_comment(comments: &[LineComment], line: u32, sequence: u64) -> Opti
         .find(|comment| comment.line == line && comment.comment_sequence() == sequence)
 }
 
-fn fold_selected_comment(editor: &mut Editor, folded: bool, cx: &mut Context<Editor>) {
+fn fold_selected_comment(editor: &mut Editor, fold: CommentFold, cx: &mut Context<Editor>) {
     let anchor = editor.selections.newest_anchor().start;
     let Some(mut target) = editor_comment_target(editor, anchor..anchor, cx) else {
         return;
@@ -701,7 +711,7 @@ fn fold_selected_comment(editor: &mut Editor, folded: bool, cx: &mut Context<Edi
             line_comment_at(
                 store.read(cx).comments(&path),
                 target.first_line,
-                !options.hide_done_in_editor,
+                options.shows_done_comments(),
             )
             .map(|comment| (name, comment))
         })
@@ -712,14 +722,14 @@ fn fold_selected_comment(editor: &mut Editor, folded: bool, cx: &mut Context<Edi
     let store_name = store_name.clone();
     target.first_line = comment.line;
     target.sequence = Some(comment.comment_sequence());
-    set_line_comment_fold(editor, &store_name, &target, folded, cx);
+    set_line_comment_fold(editor, &store_name, &target, fold, cx);
 }
 
 fn set_line_comment_fold(
     editor: &mut Editor,
     store_name: &CommentStoreName,
     target: &CommentTarget,
-    folded: bool,
+    fold: CommentFold,
     cx: &mut Context<Editor>,
 ) {
     let Some(addon) = editor.addon_mut::<LineCommentAddon>() else {
@@ -734,10 +744,9 @@ fn set_line_comment_fold(
         target.first_line,
         sequence,
     );
-    let changed = if folded {
-        addon.folded_comments.insert(key)
-    } else {
-        addon.folded_comments.remove(&key)
+    let changed = match fold {
+        CommentFold::Folded => addon.folded_comments.insert(key),
+        CommentFold::Unfolded => addon.folded_comments.remove(&key),
     };
     if changed {
         show_comments(editor, cx);
@@ -886,7 +895,7 @@ fn prompt_store_comment(
                 store.save_comment_change(
                     &path,
                     comment.line,
-                    Some(original),
+                    Some(current.clone()),
                     (!comment.text.is_empty()).then_some(comment),
                     cx,
                 )
@@ -938,30 +947,6 @@ fn comment_done_icon(done: bool) -> (IconName, &'static str) {
     } else {
         (IconName::Chat, "Mark Comment Done")
     }
-}
-
-fn update_comment_done(
-    editor: &WeakEntity<Editor>,
-    store: &Entity<CommentStore>,
-    target: &CommentTarget,
-    done: bool,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    editor
-        .update(cx, |editor, cx| {
-            let task = store.update(cx, |store, cx| {
-                store.set_comment_done(
-                    &target.abs_path.to_string_lossy(),
-                    target.first_line,
-                    target.sequence,
-                    done,
-                    cx,
-                )
-            });
-            editor.detach_and_notify_err(task, window, cx);
-        })
-        .ok();
 }
 
 fn line_comment_menu_entries(
@@ -1045,17 +1030,17 @@ fn fold_line_comment_entry(
     target: &CommentTarget,
     folded: bool,
 ) -> ContextMenu {
-    let label = if folded {
-        "Unfold Line Comment"
+    let (label, fold) = if folded {
+        ("Unfold Line Comment", CommentFold::Unfolded)
     } else {
-        "Fold Line Comment"
+        ("Fold Line Comment", CommentFold::Folded)
     };
     let target = target.clone();
     let store_name = store_name.clone();
     menu.entry(label, None, move |_, cx| {
         editor
             .update(cx, |editor, cx| {
-                set_line_comment_fold(editor, &store_name, &target, !folded, cx);
+                set_line_comment_fold(editor, &store_name, &target, fold, cx);
             })
             .ok();
     })
@@ -1098,7 +1083,12 @@ fn render_comment(
             cx.stop_propagation();
             fold_editor
                 .update(cx, |editor, cx| {
-                    set_line_comment_fold(editor, &fold_store_name, &fold_target, !folded, cx);
+                    let fold = if folded {
+                        CommentFold::Unfolded
+                    } else {
+                        CommentFold::Folded
+                    };
+                    set_line_comment_fold(editor, &fold_store_name, &fold_target, fold, cx);
                 })
                 .ok();
         });
@@ -1163,4 +1153,31 @@ fn render_comment(
         )
         .children(text)
         .into_any_element()
+}
+
+fn update_comment_done(
+    editor: &WeakEntity<Editor>,
+    store: &Entity<CommentStore>,
+    target: &CommentTarget,
+    done: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(sequence) = target.sequence else {
+        return;
+    };
+    editor
+        .update(cx, |editor, cx| {
+            let task = store.update(cx, |store, cx| {
+                store.set_comment_done(
+                    &target.abs_path.to_string_lossy(),
+                    target.first_line,
+                    Some(sequence),
+                    done,
+                    cx,
+                )
+            });
+            editor.detach_and_notify_err(task, window, cx);
+        })
+        .ok();
 }

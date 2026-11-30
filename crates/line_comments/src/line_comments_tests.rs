@@ -604,8 +604,8 @@ async fn test_prompt_writes_changes_and_deletes_a_comment(cx: &mut TestAppContex
     submit("rename\nwith reason", &mut cx);
     assert_eq!(
         stored_comments(&fs, &store_path).await,
-        json!({ "version": STORE_VERSION, "files": { FILE: [
-            { "line": 2, "end_line": 3, "text": "rename\nwith reason", "orphaned": false, "author": "human" },
+        json!({ "version": STORE_VERSION, "last_sequence": 1, "files": { FILE: [
+            { "line": 2, "sequence": 1, "end_line": 3, "text": "rename\nwith reason", "orphaned": false, "author": "human" },
         ] } })
     );
     assert_eq!(
@@ -681,7 +681,7 @@ async fn test_prompt_writes_changes_and_deletes_a_comment(cx: &mut TestAppContex
     submit("", &mut cx);
     assert_eq!(
         stored_comments(&fs, &store_path).await,
-        json!({ "version": STORE_VERSION, "files": {} })
+        json!({ "version": STORE_VERSION, "last_sequence": 2, "files": {} })
     );
     assert_eq!(
         editor_content_with_blocks(&editor, &mut cx),
@@ -695,6 +695,31 @@ async fn test_prompt_writes_changes_and_deletes_a_comment(cx: &mut TestAppContex
             0
         );
     });
+}
+
+#[gpui::test]
+async fn test_comment_text_edit_keeps_a_done_change(cx: &mut TestAppContext) {
+    let (fs, editor, path, mut cx) =
+        open_file(FILE, Some(json!([{ "line": 1, "text": "Original" }])), cx).await;
+    let store = editor.read_with(&cx, |editor, cx| {
+        crate::editor_comment_store(editor, cx).unwrap()
+    });
+    cx.dispatch_action(OpenLineComment);
+    cx.run_until_parked();
+    store
+        .update(&mut cx, |store, cx| {
+            store.edit_comment(FILE, 1, None, Some(true), cx)
+        })
+        .await
+        .unwrap();
+    cx.dispatch_action(SelectAll);
+    cx.simulate_input("Edited");
+    cx.dispatch_action(NewlineBelow);
+    cx.run_until_parked();
+
+    let saved = stored_comments(&fs, &path).await;
+    assert_eq!(saved["files"][FILE][0]["text"], "Edited");
+    assert_eq!(saved["files"][FILE][0]["done"], true);
 }
 
 #[gpui::test]
@@ -804,8 +829,8 @@ async fn test_file_outside_the_workspace_folders_uses_the_workspace_store(cx: &m
     cx.run_until_parked();
     assert_eq!(
         stored_comments(&fs, &store_path).await,
-        json!({ "version": STORE_VERSION, "files": { LOOSE_FILE: [
-            { "line": 1, "text": "tighten", "orphaned": false, "author": "human" },
+        json!({ "version": STORE_VERSION, "last_sequence": 1, "files": { LOOSE_FILE: [
+            { "line": 1, "sequence": 1, "text": "tighten", "orphaned": false, "author": "human" },
         ] } })
     );
     assert_eq!(

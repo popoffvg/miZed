@@ -216,11 +216,7 @@ impl McpServerTool for ReadComment {
         let CommentLocation { path, line } = input.location;
         let store = open_comment_store(input.store, cx).await?;
         let result = cx.update(|cx| {
-            let comment = store
-                .read(cx)
-                .comments(&path)
-                .iter()
-                .find(|comment| comment.line == line);
+            let comment = store.read(cx).latest_comment(&path, line);
             comment_result(&path, comment)
         })?;
         mcp_response(result)
@@ -305,7 +301,7 @@ async fn open_comment_store(
             .database_id()
             .context("Line comments need a saved workspace")?;
         let fs = workspace.app_state().fs.clone();
-        let store = CommentStore::workspace_comment_store(id, name, fs, cx);
+        let store = CommentStore::open_workspace_comment_store(id, name, fs, cx);
         let readiness = if store.read(cx).is_loaded() {
             None
         } else {

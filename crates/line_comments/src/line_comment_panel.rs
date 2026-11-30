@@ -321,7 +321,7 @@ impl LineCommentsPanel {
         let layout = self.layout;
         let status_filter = self.status_filter;
         let selection = self.selection.clone();
-        let hide_done_in_editor = selection.read(cx).hide_done_in_editor;
+        let shows_done_comments = selection.read(cx).shows_done_comments();
         PopoverMenu::new("comments-view-options")
             .trigger_with_tooltip(
                 IconButton::new("comments-view-options-trigger", IconName::Filter)
@@ -372,14 +372,12 @@ impl LineCommentsPanel {
                         .header("Editor")
                         .item(
                             ContextMenuEntry::new("Hide Done Comments in Editor")
-                                .toggle(IconPosition::End, hide_done_in_editor)
+                                .toggle(IconPosition::End, !shows_done_comments)
                                 .handler({
                                     let selection = selection.clone();
                                     move |_, cx| {
                                         selection.update(cx, |selection, cx| {
-                                            selection.hide_done_in_editor =
-                                                !selection.hide_done_in_editor;
-                                            cx.notify();
+                                            selection.toggle_done_comments(cx);
                                         });
                                     }
                                 }),
@@ -894,21 +892,20 @@ mod tests {
         });
 
         let options = panel.read_with(&cx, |panel, _| panel.selection.clone());
-        for hide_done in [true, false] {
+        for shows_done_comments in [false, true] {
             options.update(&mut cx, |options, cx| {
-                options.hide_done_in_editor = hide_done;
-                cx.notify();
+                options.toggle_done_comments(cx);
             });
             cx.run_until_parked();
             let content = editor::test::editor_content_with_blocks(&editor, &mut cx);
             assert!(content.contains("check zebra"));
-            assert_eq!(content.contains("check apple"), !hide_done);
+            assert_eq!(content.contains("check apple"), shows_done_comments);
             editor.read_with(&cx, |editor, cx| {
                 assert_eq!(
                     editor
                         .highlighted_rows::<crate::LineCommentTargetHighlights>(cx)
                         .count(),
-                    if hide_done { 2 } else { 3 }
+                    if shows_done_comments { 3 } else { 2 }
                 );
             });
             panel.read_with(&cx, |panel, _| {

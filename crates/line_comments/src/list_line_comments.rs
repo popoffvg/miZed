@@ -1,3 +1,4 @@
+#[expect(dead_code, reason = "The reader only maps store names to paths")]
 mod comment_store_path;
 
 use std::{fs, io};

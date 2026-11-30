@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use anyhow::Context as _;
 use fs::{Fs, PathEvent, PathEventKind};
 use futures::{StreamExt as _, TryStreamExt as _};
 use gpui::{AsyncApp, Context, Entity, Subscription, Task, WeakEntity};
@@ -25,7 +26,14 @@ pub(crate) struct WorkspaceCommentOptions {
     discovery: Option<Task<()>>,
     write_store: CommentStoreName,
     pub(crate) visible_stores: Option<BTreeSet<CommentStoreName>>,
-    pub(crate) hide_done_in_editor: bool,
+    editor_comment_filter: EditorCommentFilter,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum EditorCommentFilter {
+    #[default]
+    AllComments,
+    OpenComments,
 }
 
 impl WorkspaceCommentOptions {
@@ -82,7 +90,8 @@ impl WorkspaceCommentOptions {
             return;
         };
         self.stores.entry(name.clone()).or_insert_with(|| {
-            let store = CommentStore::workspace_comment_store(workspace_id, name, fs.clone(), cx);
+            let store =
+                CommentStore::open_workspace_comment_store(workspace_id, name, fs.clone(), cx);
             let subscription = cx.observe(&store, |_, _, cx| cx.notify());
             (store, subscription)
         });
@@ -124,6 +133,18 @@ impl WorkspaceCommentOptions {
         self.stores.keys()
     }
 
+    pub(crate) fn shows_done_comments(&self) -> bool {
+        self.editor_comment_filter == EditorCommentFilter::AllComments
+    }
+
+    pub(crate) fn toggle_done_comments(&mut self, cx: &mut Context<Self>) {
+        self.editor_comment_filter = match self.editor_comment_filter {
+            EditorCommentFilter::AllComments => EditorCommentFilter::OpenComments,
+            EditorCommentFilter::OpenComments => EditorCommentFilter::AllComments,
+        };
+        cx.notify();
+    }
+
     pub(crate) fn comment_store(&self, name: &CommentStoreName) -> Option<&Entity<CommentStore>> {
         self.stores.get(name).map(|(store, _)| store)
     }
@@ -146,48 +167,54 @@ async fn watch_named_comment_stores(
     folder: PathBuf,
     cx: &mut AsyncApp,
 ) {
+    let retry_delay = Duration::from_secs(1);
     'watch: loop {
-        if fs.create_dir(&folder).await.log_err().is_none() {
-            return;
-        }
-        let (mut changes, _watcher) = fs.watch(&folder, Duration::from_millis(100)).await;
-        if reload_named_comment_stores(&options, fs.as_ref(), &folder, cx)
+        if fs
+            .create_dir(&folder)
             .await
-            .is_err()
+            .with_context(|| format!("Create the line comment store folder {}", folder.display()))
+            .log_err()
+            .is_none()
         {
-            return;
+            cx.background_executor().timer(retry_delay).await;
+            continue;
         }
-        while let Some(events) = changes.next().await {
-            if events.iter().any(|event| event.path == folder) && !fs.is_dir(&folder).await {
-                continue 'watch;
-            }
-            let Ok(changed) =
-                options.read_with(cx, |options, _| options.discovery_changed(&folder, &events))
+        let (mut changes, watcher) = fs.watch(&folder, Duration::from_millis(100)).await;
+        loop {
+            let Some(names) = list_named_comment_stores(fs.as_ref(), &folder)
+                .await
+                .with_context(|| format!("List the line comment stores in {}", folder.display()))
+                .log_err()
             else {
-                return;
+                cx.background_executor().timer(retry_delay).await;
+                continue 'watch;
             };
-            if changed
-                && reload_named_comment_stores(&options, fs.as_ref(), &folder, cx)
-                    .await
-                    .is_err()
+            if options
+                .update(cx, |options, cx| options.set_discovered_stores(names, cx))
+                .is_err()
             {
                 return;
             }
+            loop {
+                let Some(events) = changes.next().await else {
+                    drop(watcher);
+                    cx.background_executor().timer(retry_delay).await;
+                    continue 'watch;
+                };
+                if events.iter().any(|event| event.path == folder) && !fs.is_dir(&folder).await {
+                    continue 'watch;
+                }
+                let Ok(changed) =
+                    options.read_with(cx, |options, _| options.discovery_changed(&folder, &events))
+                else {
+                    return;
+                };
+                if changed {
+                    break;
+                }
+            }
         }
-        return;
     }
-}
-
-async fn reload_named_comment_stores(
-    options: &WeakEntity<WorkspaceCommentOptions>,
-    fs: &dyn Fs,
-    folder: &Path,
-    cx: &mut AsyncApp,
-) -> anyhow::Result<()> {
-    if let Some(names) = list_named_comment_stores(fs, folder).await.log_err() {
-        options.update(cx, |options, cx| options.set_discovered_stores(names, cx))?;
-    }
-    Ok(())
 }
 
 async fn list_named_comment_stores(
@@ -204,4 +231,50 @@ async fn list_named_comment_stores(
         }
     }
     Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fs::{FakeFs, RemoveOptions};
+    use gpui::{AppContext as _, TestAppContext};
+
+    #[gpui::test]
+    async fn discovery_retries_after_folder_creation_fails(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        let workspace_id = WorkspaceId::from_i64(1);
+        let folder = named_comment_store_folder(workspace_id.into());
+        let parent = folder.parent().unwrap();
+        fs.create_dir(parent.parent().unwrap()).await.unwrap();
+        fs.insert_file(parent, Vec::new()).await;
+        let options = cx.update(|cx| {
+            cx.new(|cx| {
+                let mut options = WorkspaceCommentOptions::default();
+                options.connect(workspace_id, fs.clone(), cx);
+                options
+            })
+        });
+        while cx.executor().tick() {}
+        fs.remove_file(parent, RemoveOptions::default())
+            .await
+            .unwrap();
+        fs.create_dir(&folder).await.unwrap();
+        let store = serde_json::json!({
+            "version": crate::comment_store::STORE_VERSION,
+            "files": {}
+        });
+        fs.insert_file(
+            folder.join("store-review.json"),
+            store.to_string().into_bytes(),
+        )
+        .await;
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        while cx.executor().tick() {}
+
+        cx.update(|cx| {
+            let review: CommentStoreName = "review".parse().unwrap();
+            assert!(options.read(cx).comment_store(&review).is_some());
+        });
+    }
 }
