@@ -10010,6 +10010,7 @@ dependencies = [
  "git_ui",
  "gpui",
  "language",
+ "markdown",
  "multi_buffer",
  "paths",
  "picker",

@@ -29,6 +29,7 @@ fuzzy_nucleo.workspace = true
 git_ui.workspace = true
 gpui.workspace = true
 language.workspace = true
+markdown.workspace = true
 multi_buffer.workspace = true
 paths.workspace = true
 picker.workspace = true

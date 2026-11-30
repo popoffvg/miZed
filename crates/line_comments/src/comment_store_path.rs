@@ -1,9 +1,13 @@
-use std::{fmt, path::PathBuf, str::FromStr};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 const DEFAULT_COMMENT_STORE: &str = "default";
 const MAX_STORE_NAME_LENGTH: usize = 64;
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CommentStoreName(String);
 
 impl Default for CommentStoreName {
@@ -34,13 +38,32 @@ impl FromStr for CommentStoreName {
     }
 }
 
+const NAMED_STORE_PREFIX: &str = "store-";
+const STORE_SUFFIX: &str = ".json";
+
+pub(crate) fn named_comment_store_folder(workspace_id: i64) -> PathBuf {
+    paths::data_dir()
+        .join("line_comments")
+        .join(workspace_id.to_string())
+}
+
+pub(crate) fn named_comment_store(path: &Path) -> Option<CommentStoreName> {
+    let name = path
+        .file_name()?
+        .to_str()?
+        .strip_prefix(NAMED_STORE_PREFIX)?
+        .strip_suffix(STORE_SUFFIX)?;
+    let store: CommentStoreName = name.parse().ok()?;
+    (store.0 == name && name != DEFAULT_COMMENT_STORE).then_some(store)
+}
+
 pub(crate) fn line_comment_store_path(workspace_id: i64, name: &CommentStoreName) -> PathBuf {
-    let folder = paths::data_dir().join("line_comments");
     if name.0 == DEFAULT_COMMENT_STORE {
-        folder.join(format!("{workspace_id}.json"))
+        paths::data_dir()
+            .join("line_comments")
+            .join(format!("{workspace_id}{STORE_SUFFIX}"))
     } else {
-        folder
-            .join(workspace_id.to_string())
-            .join(format!("store-{name}.json"))
+        named_comment_store_folder(workspace_id)
+            .join(format!("{NAMED_STORE_PREFIX}{name}{STORE_SUFFIX}"))
     }
 }

@@ -143,6 +143,7 @@ impl McpServerTool for AddComment {
         let text = input.text.trim().to_owned();
         ensure!(!text.is_empty(), "Enter text for the line comment");
         let comment = LineComment {
+            sequence: None,
             line,
             end_line: input.end_line.filter(|end| *end > line),
             text,
@@ -152,12 +153,9 @@ impl McpServerTool for AddComment {
         };
 
         let store = open_comment_store(input.store, cx).await?;
-        let save = cx.update(|cx| {
-            store.update(cx, |store, cx| {
-                store.add_comment(&path, comment.clone(), cx)
-            })
-        });
-        save.await?;
+        let save =
+            cx.update(|cx| store.update(cx, |store, cx| store.add_comment(&path, comment, cx)));
+        let comment = save.await?;
         mcp_response(comment_result(&path, Some(&comment))?)
     }
 }

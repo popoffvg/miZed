@@ -291,7 +291,7 @@ impl Editor {
     }
 }
 
-fn reveal_block_below(position: Anchor, snapshot: &MultiBufferSnapshot) -> Autoscroll {
+pub(super) fn reveal_block_below(position: Anchor, snapshot: &MultiBufferSnapshot) -> Autoscroll {
     let row_below = position.to_point(snapshot).row + 1;
     if row_below > snapshot.max_point().row {
         return Autoscroll::center().for_anchor(position);

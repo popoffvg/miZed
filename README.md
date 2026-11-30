@@ -89,9 +89,11 @@ Enter sends the text as a JSON string. Escape cancels, and the result is `null`.
 
 ### Line comments
 
-Run `line comments: open line comment` in a file, diff, or commit. The command opens the comment on the first selected line or starts a comment for the selected lines. Press Enter to save. Press Shift+Enter to add a new line. To delete a comment, clear the text and press Enter. The gutter menu also has **Open Line Comment**. Run `line comments: list line comments` to search the active store and jump to a comment. Comments on past commits include the revision because miZed stores their lines against the working tree.
+Run `line comments: open line comment` in a file, diff, or commit. The command opens the comment on the first selected line in the write store. If that line has no open comment, the command starts a new one. To add a follow-up, right-click a completed comment’s icon and select **Add Follow-up**. miZed saves the follow-up on the same line in the original store.
 
-miZed keeps the comments of a workspace in `~/Library/Application Support/Zed/line_comments/<workspace id>.json`, keyed by the absolute path of each file. A change to that file shows at once. Bind the action in your keymap, for example:
+Press Enter to save. Press Shift+Enter to add a new line. To delete a comment, clear the text. Then press Enter. Run `line comments: list line comments` to search visible stores and jump to a comment. Comments on past commits include the revision because miZed stores their lines against the working tree.
+
+miZed saves the default store in `~/Library/Application Support/Zed/line_comments/<workspace id>.json`. It saves named stores in the folder with the workspace ID. Each store uses absolute file paths. You can add this binding to your keymap.
 
 ```json
 [
@@ -104,7 +106,9 @@ miZed keeps the comments of a workspace in `~/Library/Application Support/Zed/li
 
 Use the editor or MCP tools for concurrent changes to a store. Coordinate direct JSON edits with other writers.
 
-Use `line comments: select line comment store` in a file or diff. Enter a name such as `review` or `notes`. miZed creates the store when you save its first comment. The selection applies to all editors in the workspace. Select `default` to see the existing comments again. Reopened workspaces start with the default store.
+Open the **Comments** panel. Use **Show stores** to filter comments in the panel and editor. Use **Write to** to choose a store for new comments. Each workspace opens with **All stores** visible and **Write to** set to `default`. Only you can change **Write to**.
+
+The `line comments: select line comment store` command opens the **Write to** picker. Select a new name to create a store. miZed saves the store with its first comment. Agents can name a store in `add_comment`. miZed adds new stores to the pickers as soon as it discovers their files.
 
 Build the comment reader from the miZed checkout with `cargo build --locked -p line_comments --bin list-line-comments`. Add the checkout's absolute `target/debug` path to your shell's `PATH`.
 
@@ -131,7 +135,7 @@ tool_timeout_sec = 900
 After miZed restarts, the bridge connects again on the next request. If miZed interrupts a comment write, check the comment store before you retry.
 
 - `add_comment`, `read_comment`, and `list_comments` use named stores per workspace. Pass `store` to select a named store. The default is `default`.
-- `edit_comment` updates an existing comment in the selected store. Pass its absolute `path` and first `line`. Pass `text`, `done`, or both. Set `done` to `true` to mark it done or `false` to reopen it.
+- `edit_comment` updates an existing comment in the selected store. Pass its absolute `path` and first `line`. If several comments start there, the tool edits the newest one. Pass `text`, `done`, or both. Set `done` to `true` to mark it done or `false` to reopen it.
 - `clear_comments` deletes open and done comments from the selected store and returns the count. Pass an absolute `path` to clear one file. Omit `path` to clear the entire store.
 - `open_file` opens an existing local file by absolute path. Set `wait_for_close` to wait for the tab to close.
 - `open_multibuffer` opens excerpts from local files in one editor tab. Give each excerpt an absolute path and an inclusive line range. The tool groups excerpts from each file at that file's first position in the request. Set `wait_for_close` to wait for the tab to close.

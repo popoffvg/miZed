@@ -7,7 +7,7 @@ use editor::{Editor, EditorEvent};
 use file_icons::FileIcons;
 use gpui::{
     Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, ListAlignment, ListState,
-    Pixels, Render, Subscription, WeakEntity, Window, actions, list, px,
+    Pixels, Render, WeakEntity, Window, actions, list, px,
 };
 use project::Project;
 use ui::{
@@ -21,9 +21,11 @@ use workspace::{
 };
 
 use crate::{
-    CommentStore, CommentStoreSelection, ProjectWorkspaces, comment_done_icon,
+    WorkspaceCommentOptions, comment_done_icon,
+    comment_store_picker::{CommentStorePickerMode, open_comment_store_picker},
+    comment_store_selection,
     line_comment_picker::{LineCommentMatch, match_line_comments, open_comment_location},
-    multiline_comment_label, workspace_comment_store,
+    multiline_comment_label,
 };
 
 actions!(line_comment_panel, [ToggleFocus]);
@@ -37,11 +39,7 @@ pub fn add_line_comments_panel(
     if !project.read(cx).is_local() {
         return;
     }
-    let Some(selection) = cx
-        .try_global::<ProjectWorkspaces>()
-        .and_then(|workspaces| workspaces.0.get(&project.entity_id()))
-        .map(|stores| stores.selection.clone())
-    else {
+    let Some(selection) = comment_store_selection(&project, cx) else {
         return;
     };
     let workspace_handle = cx.weak_entity();
@@ -227,8 +225,7 @@ fn append_comment_tree(
 struct LineCommentsPanel {
     workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
-    selection: Entity<CommentStoreSelection>,
-    store: Option<(Entity<CommentStore>, Subscription)>,
+    selection: Entity<WorkspaceCommentOptions>,
     filter: Entity<Editor>,
     focus: FocusHandle,
     layout: CommentLayout,
@@ -244,7 +241,7 @@ impl LineCommentsPanel {
         workspace: WeakEntity<Workspace>,
         workspace_id: Option<WorkspaceId>,
         project: Entity<Project>,
-        selection: Entity<CommentStoreSelection>,
+        selection: Entity<WorkspaceCommentOptions>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -259,13 +256,13 @@ impl LineCommentsPanel {
             }
         })
         .detach();
-        cx.observe_in(&selection, window, |panel, _, window, cx| {
-            panel.sync_comment_store(None, window, cx);
+        cx.observe_in(&selection, window, |panel, _, _, cx| {
+            panel.refresh_comments(cx);
         })
         .detach();
         if let Some(workspace) = workspace.upgrade() {
-            cx.observe_in(&workspace, window, |panel, _, window, cx| {
-                panel.sync_comment_store(None, window, cx);
+            cx.observe_in(&workspace, window, |panel, _, _, cx| {
+                panel.sync_comment_store(None, cx);
             })
             .detach();
         }
@@ -273,7 +270,6 @@ impl LineCommentsPanel {
             workspace,
             project,
             selection,
-            store: None,
             filter,
             focus: cx.focus_handle(),
             layout: CommentLayout::default(),
@@ -283,18 +279,13 @@ impl LineCommentsPanel {
             rows: Vec::new(),
             comment_list: ListState::new(0, ListAlignment::Top, px(500.)),
         };
-        cx.defer_in(window, move |panel, window, cx| {
-            panel.sync_comment_store(workspace_id, window, cx);
+        cx.defer_in(window, move |panel, _, cx| {
+            panel.sync_comment_store(workspace_id, cx);
         });
         panel
     }
 
-    fn sync_comment_store(
-        &mut self,
-        workspace_id: Option<WorkspaceId>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn sync_comment_store(&mut self, workspace_id: Option<WorkspaceId>, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
@@ -302,36 +293,25 @@ impl LineCommentsPanel {
         let Some(workspace_id) = workspace_id.or_else(|| workspace.database_id()) else {
             return;
         };
-        let store = workspace_comment_store(workspace_id, &self.selection, &self.project, cx);
-        if self
-            .store
-            .as_ref()
-            .is_some_and(|(current, _)| current == &store)
-        {
-            return;
-        }
-        let subscription = cx.observe_in(&store, window, |panel, _, _, cx| {
-            panel.refresh_comments(cx);
-        });
-        self.store = Some((store, subscription));
-        self.refresh_comments(cx);
+        let fs = self.project.read(cx).fs().clone();
+        self.selection
+            .update(cx, |options, cx| options.connect(workspace_id, fs, cx));
     }
 
     fn refresh_comments(&mut self, cx: &mut Context<Self>) {
         let query = self.filter.read(cx).text(cx);
-        self.rows = self.store.as_ref().map_or_else(Vec::new, |(store, _)| {
-            let mut matches = match_line_comments(store.read(cx), &query, multiline_comment_label);
-            if let Some(status) = self.status_filter {
-                matches.retain(|comment| CommentStatus::for_comment(comment) == status);
-            }
-            comment_rows(
-                matches,
-                self.layout,
-                &self.collapsed,
-                self.project.read(cx),
-                cx,
-            )
-        });
+        let mut matches =
+            match_line_comments(self.selection.read(cx), &query, multiline_comment_label, cx);
+        if let Some(status) = self.status_filter {
+            matches.retain(|comment| CommentStatus::for_comment(comment) == status);
+        }
+        self.rows = comment_rows(
+            matches,
+            self.layout,
+            &self.collapsed,
+            self.project.read(cx),
+            cx,
+        );
         self.comment_list.reset(self.rows.len());
         cx.notify();
     }
@@ -340,6 +320,8 @@ impl LineCommentsPanel {
         let panel = cx.weak_entity();
         let layout = self.layout;
         let status_filter = self.status_filter;
+        let selection = self.selection.clone();
+        let hide_done_in_editor = selection.read(cx).hide_done_in_editor;
         PopoverMenu::new("comments-view-options")
             .trigger_with_tooltip(
                 IconButton::new("comments-view-options-trigger", IconName::Filter)
@@ -386,9 +368,73 @@ impl LineCommentsPanel {
                                 )
                             },
                         )
+                        .separator()
+                        .header("Editor")
+                        .item(
+                            ContextMenuEntry::new("Hide Done Comments in Editor")
+                                .toggle(IconPosition::End, hide_done_in_editor)
+                                .handler({
+                                    let selection = selection.clone();
+                                    move |_, cx| {
+                                        selection.update(cx, |selection, cx| {
+                                            selection.hide_done_in_editor =
+                                                !selection.hide_done_in_editor;
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        )
                 }))
             })
             .anchor(gpui::Anchor::TopRight)
+    }
+
+    fn render_store_picker(
+        &self,
+        mode: CommentStorePickerMode,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let options = self.selection.read(cx);
+        let value = match mode {
+            CommentStorePickerMode::Visibility => match &options.visible_stores {
+                None => "All stores".to_string(),
+                Some(stores) if stores.is_empty() => "No stores".to_string(),
+                Some(stores) if stores.len() == 1 => stores
+                    .iter()
+                    .next()
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
+                Some(stores) => format!("{} stores", stores.len()),
+            },
+            CommentStorePickerMode::Write => options.write_store_name().to_string(),
+        };
+        let label = format!("{}: {value}", mode.label());
+        div()
+            .min_w_0()
+            .flex_1()
+            .debug_selector(move || mode.label().to_string())
+            .child(
+                ui::Button::new(mode.label(), label.clone())
+                    .width(gpui::relative(1.))
+                    .truncate(true)
+                    .label_size(LabelSize::Small)
+                    .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::Small))
+                    .tooltip(Tooltip::text(label))
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        panel
+                            .workspace
+                            .update(cx, |workspace, cx| {
+                                open_comment_store_picker(
+                                    workspace,
+                                    mode,
+                                    panel.selection.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .ok();
+                    })),
+            )
     }
 
     fn render_comment_row(
@@ -433,6 +479,7 @@ impl LineCommentsPanel {
                     CommentLayout::Grouped => line.to_string(),
                     CommentLayout::Flat => format!("{}:{line}", comment_node_name(&path)),
                 };
+                let location = format!("{location} · {}", comment.store);
                 item.child(
                     h_flex()
                         .w_full()
@@ -485,6 +532,8 @@ impl LineCommentsPanel {
         let path = comment.path.to_string_lossy().into_owned();
         let line = comment.line;
         let done = !comment.done;
+        let sequence = Some(comment.sequence);
+        let store_name = comment.store.clone();
         IconButton::new("comment-done", icon)
             .icon_size(IconSize::Small)
             .size(ButtonSize::Compact)
@@ -492,11 +541,12 @@ impl LineCommentsPanel {
             .tooltip(Tooltip::text(label))
             .on_click(cx.listener(move |panel, _, window, cx| {
                 cx.stop_propagation();
-                let Some((store, _)) = &panel.store else {
+                let Some(store) = panel.selection.read(cx).comment_store(&store_name).cloned()
+                else {
                     return;
                 };
                 let save = store.update(cx, |store, cx| {
-                    store.set_comment_done(&path, line, done, cx)
+                    store.set_comment_done(&path, line, sequence, done, cx)
                 });
                 save.detach_and_notify_err(panel.workspace.clone(), window, cx);
             }))
@@ -612,9 +662,7 @@ impl Panel for LineCommentsPanel {
 
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         if active {
-            cx.defer_in(window, |panel, window, cx| {
-                panel.sync_comment_store(None, window, cx)
-            });
+            cx.defer_in(window, |panel, _, cx| panel.sync_comment_store(None, cx));
         }
     }
 }
@@ -625,6 +673,14 @@ impl Render for LineCommentsPanel {
             .track_focus(&self.focus)
             .size_full()
             .min_h_0()
+            .child(
+                h_flex()
+                    .px_2()
+                    .pt_2()
+                    .gap_2()
+                    .child(self.render_store_picker(CommentStorePickerMode::Visibility, cx))
+                    .child(self.render_store_picker(CommentStorePickerMode::Write, cx)),
+            )
             .child(
                 h_flex()
                     .p_2()
@@ -664,9 +720,118 @@ impl Render for LineCommentsPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fs::Fs as _;
     use gpui::TestAppContext;
     use serde_json::json;
     use util::path;
+
+    #[gpui::test]
+    async fn test_comments_panel_store_pickers_are_independent(cx: &mut TestAppContext) {
+        let file = path!("/root/a.rs");
+        let (fs, editor, default_path, mut cx) = crate::line_comments_tests::open_file(
+            file,
+            Some(json!([{ "line": 1, "text": "default comment" }])),
+            cx,
+        )
+        .await;
+        let workspace = editor.read_with(&cx, |editor, _| editor.workspace().unwrap());
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            add_line_comments_panel(workspace, window, cx);
+            workspace
+                .focus_panel::<LineCommentsPanel>(window, cx)
+                .unwrap()
+        });
+        let named_folder = default_path.with_extension("");
+        let open_store = |selector, query, cx: &mut gpui::VisualTestContext| {
+            let button = cx.debug_bounds(selector).unwrap();
+            cx.simulate_mouse_move(button.center(), None, Default::default());
+            cx.simulate_click(button.center(), Default::default());
+            cx.run_until_parked();
+            for _ in 0..3 {
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+            }
+            cx.simulate_input(query);
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let confirm = cx.build_action("menu::Confirm", None).unwrap();
+                window.dispatch_action(confirm, cx);
+            });
+            cx.run_until_parked();
+        };
+        let visible_comments = |panel: &LineCommentsPanel| -> Vec<String> {
+            panel
+                .rows
+                .iter()
+                .filter_map(|row| match &row.entry {
+                    CommentEntry::Comment(comment) => Some(comment.text.to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        fs.atomic_write(
+            named_folder.join("store-review.json"),
+            json!({ "version": 1, "files": { file: [{ "line": 2, "text": "review comment" }] } })
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(
+                visible_comments(panel),
+                ["default comment", "review comment"]
+            );
+            assert_eq!(
+                panel.selection.read(cx).write_store_name().to_string(),
+                "default"
+            );
+        });
+
+        open_store("Show stores", "review", &mut cx);
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(visible_comments(panel), ["review comment"]);
+            assert_eq!(
+                panel.selection.read(cx).write_store_name().to_string(),
+                "default"
+            );
+        });
+        cx.update(|window, cx| {
+            let cancel = cx.build_action("menu::Cancel", None).unwrap();
+            window.dispatch_action(cancel, cx);
+        });
+        cx.run_until_parked();
+
+        fs.atomic_write(
+            named_folder.join("store-explanation.json"),
+            json!({ "version": 1, "files": { file: [{ "line": 3, "text": "new explanation" }] } })
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        cx.run_until_parked();
+        open_store("Write to", "explanation", &mut cx);
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(
+                panel.selection.read(cx).write_store_name().to_string(),
+                "explanation"
+            );
+            assert_eq!(panel.filter.read(cx).text(cx), "");
+            assert_eq!(visible_comments(panel), ["review comment"]);
+        });
+
+        open_store("Show stores", "all stores", &mut cx);
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(
+                visible_comments(panel),
+                ["default comment", "review comment", "new explanation"]
+            );
+            assert_eq!(
+                panel.selection.read(cx).write_store_name().to_string(),
+                "explanation"
+            );
+        });
+    }
 
     #[gpui::test]
     async fn test_comments_panel_filters_and_sorts_workspace_comments(cx: &mut TestAppContext) {
@@ -683,14 +848,15 @@ mod tests {
         .await;
         fs.insert_tree(path!("/root/src"), json!({ "b.rs": "one\n" }))
             .await;
-        let store = editor.read_with(&cx, |editor, _| {
-            crate::editor_comment_store(editor).unwrap()
+        let store = editor.read_with(&cx, |editor, cx| {
+            crate::editor_comment_store(editor, cx).unwrap()
         });
         store
             .update(&mut cx, |store, cx| {
                 store.upsert(
                     path!("/root/src/b.rs"),
                     crate::LineComment {
+                        sequence: None,
                         line: 1,
                         end_line: None,
                         text: "nested comment".into(),
@@ -726,6 +892,33 @@ mod tests {
             assert!(matches!(&panel.rows[6].entry, CommentEntry::File(CommentStatus::Open, path) if comment_node_name(path) == "b.rs"));
             assert_eq!(panel.rows[7].depth, 4);
         });
+
+        let options = panel.read_with(&cx, |panel, _| panel.selection.clone());
+        for hide_done in [true, false] {
+            options.update(&mut cx, |options, cx| {
+                options.hide_done_in_editor = hide_done;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let content = editor::test::editor_content_with_blocks(&editor, &mut cx);
+            assert!(content.contains("check zebra"));
+            assert_eq!(content.contains("check apple"), !hide_done);
+            editor.read_with(&cx, |editor, cx| {
+                assert_eq!(
+                    editor
+                        .highlighted_rows::<crate::LineCommentTargetHighlights>(cx)
+                        .count(),
+                    if hide_done { 2 } else { 3 }
+                );
+            });
+            panel.read_with(&cx, |panel, _| {
+                assert!(matches!(
+                    &panel.rows[8].entry,
+                    CommentEntry::Status(CommentStatus::Done, 1)
+                ));
+            });
+        }
+
         panel.update(&mut cx, |panel, cx| {
             panel
                 .collapsed
@@ -746,6 +939,22 @@ mod tests {
             assert!(matches!(&panel.rows[3].entry, CommentEntry::Comment(comment) if comment.text == "check apple\nsecond line"));
         });
         panel.update(&mut cx, |panel, cx| {
+            panel.collapsed.paths.clear();
+            panel.status_filter = Some(CommentStatus::Open);
+            for layout in [CommentLayout::Grouped, CommentLayout::Flat] {
+                panel.layout = layout;
+                panel.refresh_comments(cx);
+                assert!(panel.rows.iter().all(|row| match &row.entry {
+                    CommentEntry::Status(status, _)
+                    | CommentEntry::Folder(status, _)
+                    | CommentEntry::File(status, _) => *status == CommentStatus::Open,
+                    CommentEntry::Comment(comment) => !comment.done,
+                }));
+                assert!(panel.rows.iter().any(|row| matches!(
+                    &row.entry,
+                    CommentEntry::Comment(comment) if comment.text == "check zebra"
+                )));
+            }
             panel.status_filter = Some(CommentStatus::Done);
             panel.refresh_comments(cx);
             assert_eq!(panel.rows.len(), 2);

@@ -67,7 +67,21 @@ async fn test_mcp_edits_comment_text_and_done_state(cx: &mut TestAppContext) {
     input["done"] = json!(false);
     expected["comment"].as_object_mut().unwrap().remove("done");
     assert_eq!(call(EditComment, input, &mut async_cx).await, expected);
-    assert_eq!(call(ReadComment, location, &mut async_cx).await, expected);
+    assert_eq!(
+        call(ReadComment, location.clone(), &mut async_cx).await,
+        expected
+    );
+
+    let mut input = location.clone();
+    input["done"] = json!(true);
+    expected["comment"]["done"] = json!(true);
+    assert_eq!(call(EditComment, input, &mut async_cx).await, expected);
+
+    let mut input = location.clone();
+    input["text"] = json!("Follow up");
+    let follow_up = call(AddComment, input, &mut async_cx).await;
+    assert_eq!(follow_up["comment"]["text"], "Follow up");
+    assert_eq!(call(ReadComment, location, &mut async_cx).await, follow_up);
 }
 
 #[gpui::test]

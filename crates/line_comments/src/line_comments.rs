@@ -1,11 +1,18 @@
 mod comment_store;
 mod comment_store_path;
+mod comment_store_picker;
 mod line_comment_panel;
 mod line_comment_picker;
+mod line_comment_text;
 #[cfg(test)]
 mod line_comments_tests;
+mod workspace_comment_stores;
 
-use std::{ops::Range, path::PathBuf, sync::Arc};
+use std::{
+    ops::Range,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
 
 use anyhow::{Context as _, Result};
 use collections::{HashMap, HashSet};
@@ -19,11 +26,13 @@ use gpui::{
     actions,
 };
 use language::{DiskState, LocalFile as _, Point, ToPoint as _};
-use ui::{ContextMenu, Tooltip, prelude::*, right_click_menu};
+use line_comment_text::{new_comment_text, render_comment_text};
+use ui::{ContextMenu, Disclosure, prelude::*, right_click_menu};
 use workspace::{
     Workspace,
     notifications::{NotifyResultExt as _, NotifyTaskExt as _},
 };
+use workspace_comment_stores::WorkspaceCommentOptions;
 
 pub use comment_store::{Author, CommentStore, LineComment};
 pub use comment_store_path::CommentStoreName;
@@ -32,16 +41,18 @@ pub use line_comment_panel::add_line_comments_panel;
 actions!(
     line_comments,
     [
-        /// Opens the comment on the first selected line or starts one for the selected lines.
+        /// Edits the open comment on the first selected line or starts a new comment.
         #[action(deprecated_aliases = [
             "line_comments::AddLineComment",
             "line_comments::EditLineComment",
             "git::EditLineComment",
         ])]
         OpenLineComment,
-        /// Searches comments in the active workspace store.
+        FoldLineComment,
+        UnfoldLineComment,
+        /// Searches comments in visible stores.
         ListLineComments,
-        /// Selects the workspace store used to show and edit line comments.
+        /// Selects the store for new line comments.
         SelectLineCommentStore,
     ]
 );
@@ -52,11 +63,12 @@ pub fn init(cx: &mut App) {
             prompt_diff_comment(workspace, window, cx)
         });
         workspace.register_action(line_comment_picker::list_line_comments);
+        workspace.register_action(comment_store_picker::select_line_comment_store);
         workspace.register_action(line_comment_panel::toggle_line_comments_panel);
         let project_id = workspace.project().entity_id();
         let workspace_id = cx.entity_id();
         let workspace = cx.weak_entity();
-        let selection = cx.new(|_| CommentStoreSelection::default());
+        let selection = cx.new(|_| WorkspaceCommentOptions::default());
         cx.default_global::<ProjectWorkspaces>().0.insert(
             project_id,
             WorkspaceCommentStores {
@@ -89,19 +101,23 @@ impl Global for ProjectWorkspaces {}
 
 struct WorkspaceCommentStores {
     workspace: WeakEntity<Workspace>,
-    selection: Entity<CommentStoreSelection>,
+    selection: Entity<WorkspaceCommentOptions>,
 }
-
-#[derive(Default)]
-struct CommentStoreSelection(CommentStoreName);
 
 /// The lines a comment covers, and the revision of the file the lines were read on.
 #[derive(Clone)]
 struct CommentTarget {
     abs_path: PathBuf,
     first_line: u32,
+    sequence: Option<u64>,
     last_line: u32,
     revision: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum CommentPrompt {
+    Open,
+    FollowUp,
 }
 
 /// The 1-based first and last line that a selection covers. A selection that ends at the
@@ -120,15 +136,21 @@ fn selected_lines(range: Range<Point>) -> (u32, u32) {
 /// covers, in every buffer of the editor.
 struct LineCommentAddon {
     editor: WeakEntity<Editor>,
-    store: Option<(Entity<CommentStore>, Subscription)>,
-    selection_subscription: Option<Subscription>,
+    selection_subscription: Option<(Entity<WorkspaceCommentOptions>, Subscription)>,
     workspace_subscription: Option<Subscription>,
     block_ids: Vec<CustomBlockId>,
-    collapsed_comments: HashSet<(PathBuf, u32)>,
-    _subscriptions: [Subscription; 3],
+    folded_comments: HashSet<(CommentStoreName, PathBuf, u32, u64)>,
+    _subscriptions: [Subscription; 4],
 }
 
 enum LineCommentTargetHighlights {}
+
+impl LineCommentAddon {
+    fn comment_options<'a>(&self, cx: &'a App) -> Option<&'a WorkspaceCommentOptions> {
+        let (selection, _) = self.selection_subscription.as_ref()?;
+        Some(selection.read(cx))
+    }
+}
 
 impl editor::Addon for LineCommentAddon {
     fn extend_gutter_context_menu(
@@ -138,10 +160,13 @@ impl editor::Addon for LineCommentAddon {
         anchor: Anchor,
         cx: &App,
     ) -> ContextMenu {
-        let Some((store, _)) = &self.store else {
+        let Some(options) = self.comment_options(cx) else {
             return menu;
         };
-        let store = store.read(cx);
+        let store_name = options.write_store_name();
+        let Some(store) = options.comment_store(store_name) else {
+            return menu;
+        };
         let Some(line_target) = editor_comment_target(editor, anchor..anchor, cx) else {
             return menu;
         };
@@ -156,26 +181,47 @@ impl editor::Addon for LineCommentAddon {
             .then(|| editor_comment_target(editor, selection.start..selection.end, cx))
             .flatten();
         let existing_comment = line_comment_at(
-            store.comments(&line_target.abs_path.to_string_lossy()),
+            store
+                .read(cx)
+                .comments(&line_target.abs_path.to_string_lossy()),
             line_target.first_line,
+            true,
         );
         let mut target = selection_target.unwrap_or_else(|| line_target.clone());
         if let Some(comment) = existing_comment {
             target = line_target;
             target.first_line = comment.line;
+            target.sequence = Some(comment.comment_sequence());
             target.last_line = comment.last_line();
         }
-        menu = open_line_comment_entry(
+        menu = line_comment_menu_entries(
             menu.separator(),
             self.editor.clone(),
             anchor,
             target.clone(),
+            store,
+            cx,
         );
         if let Some(comment) = existing_comment {
             let done = comment.done;
+            if options
+                .visible_comment_stores()
+                .any(|(name, _)| name == store_name)
+                && (!done || !options.hide_done_in_editor)
+            {
+                let folded = self.folded_comments.contains(&(
+                    store_name.clone(),
+                    target.abs_path.clone(),
+                    comment.line,
+                    comment.comment_sequence(),
+                ));
+                menu =
+                    fold_line_comment_entry(menu, self.editor.clone(), store_name, &target, folded);
+            }
             let done_editor = self.editor.clone();
+            let store = store.clone();
             menu = menu.entry(comment_done_icon(done).1, None, move |window, cx| {
-                update_comment_done(&done_editor, &target, !done, window, cx);
+                update_comment_done(&done_editor, &store, &target, !done, window, cx);
             });
         }
         menu
@@ -215,23 +261,28 @@ fn register_editor(editor: &mut Editor, cx: &mut Context<Editor>) {
             .ok();
     });
     let handle = cx.weak_entity();
-    let select_subscription =
-        editor.register_action(move |_: &SelectLineCommentStore, window, cx| {
-            handle
-                .update(cx, |editor, cx| select_store(editor, window, cx))
-                .ok();
-        });
+    let fold_subscription = editor.register_action(move |_: &FoldLineComment, _, cx| {
+        handle
+            .update(cx, |editor, cx| fold_selected_comment(editor, true, cx))
+            .ok();
+    });
+    let handle = cx.weak_entity();
+    let unfold_subscription = editor.register_action(move |_: &UnfoldLineComment, _, cx| {
+        handle
+            .update(cx, |editor, cx| fold_selected_comment(editor, false, cx))
+            .ok();
+    });
     editor.register_addon(LineCommentAddon {
         editor: cx.weak_entity(),
-        store: None,
         selection_subscription: None,
         workspace_subscription: None,
         block_ids: Vec::new(),
-        collapsed_comments: HashSet::default(),
+        folded_comments: HashSet::default(),
         _subscriptions: [
             buffer_subscription,
             prompt_subscription,
-            select_subscription,
+            fold_subscription,
+            unfold_subscription,
         ],
     });
     show_comments(editor, cx);
@@ -263,85 +314,76 @@ fn connect_store(editor: &mut Editor, cx: &mut Context<Editor>) {
         }
         return;
     };
-    let store = workspace_comment_store(workspace_id, &selection, &project, cx);
-    let subscription = cx.observe(&store, |editor, _, cx| show_comments(editor, cx));
+    let fs = project.read(cx).fs().clone();
+    selection.update(cx, |options, cx| {
+        options.connect(workspace_id, fs, cx);
+    });
     let Some(addon) = editor.addon_mut::<LineCommentAddon>() else {
         return;
     };
-    if addon
-        .store
-        .as_ref()
-        .is_some_and(|(current, _)| *current != store)
-    {
-        addon.collapsed_comments.clear();
-    }
-    addon.store = Some((store, subscription));
     addon.workspace_subscription = None;
     if addon.selection_subscription.is_none() {
-        addon.selection_subscription = Some(cx.observe(&selection, |editor, _, cx| {
-            connect_store(editor, cx);
-        }));
+        let subscription = cx.observe(&selection, |editor, selection, cx| {
+            if let Some(addon) = editor.addon_mut::<LineCommentAddon>() {
+                let options = selection.read(cx);
+                addon
+                    .folded_comments
+                    .retain(|(name, path, line, sequence)| {
+                        options.comment_store(name).is_some_and(|store| {
+                            find_line_comment(
+                                store.read(cx).comments(&path.to_string_lossy()),
+                                *line,
+                                *sequence,
+                            )
+                            .is_some()
+                        })
+                    });
+            }
+            show_comments(editor, cx);
+        });
+        addon.selection_subscription = Some((selection, subscription));
     }
     show_comments(editor, cx);
 }
 
-fn workspace_comment_store(
-    workspace_id: workspace::WorkspaceId,
-    selection: &Entity<CommentStoreSelection>,
+fn comment_store_selection(
     project: &Entity<project::Project>,
-    cx: &mut App,
-) -> Entity<CommentStore> {
-    let name = selection.read(cx).0.clone();
-    let fs = project.read(cx).fs().clone();
-    CommentStore::workspace_comment_store(workspace_id, name, fs, cx)
+    cx: &App,
+) -> Option<Entity<WorkspaceCommentOptions>> {
+    cx.try_global::<ProjectWorkspaces>()?
+        .0
+        .get(&project.entity_id())
+        .map(|stores| stores.selection.clone())
 }
 
-fn select_store(editor: &mut Editor, window: &mut Window, cx: &mut Context<Editor>) {
-    let Some(selection) = editor.project().and_then(|project| {
-        cx.try_global::<ProjectWorkspaces>()?
-            .0
-            .get(&project.entity_id())
-            .map(|stores| stores.selection.clone())
-    }) else {
-        return;
-    };
-    let anchor = editor.selections.newest_anchor().start;
-    let name = selection.read(cx).0.to_string();
-    let (sender, receiver) = async_channel::bounded(1);
-    editor.show_inline_text_prompt(anchor, "Line comment store", &name, sender, window, cx);
-    let task = cx.spawn(async move |_, cx| {
-        let Ok(Some(name)) = receiver.recv().await else {
-            return Ok(());
-        };
-        let name = name.parse()?;
-        selection.update(cx, |selection, cx| {
-            if selection.0 != name {
-                selection.0 = name;
-                cx.notify();
-            }
-        });
-        anyhow::Ok(())
-    });
-    editor.detach_and_notify_err(task, window, cx);
-}
-
-fn editor_comment_store(editor: &Editor) -> Option<Entity<CommentStore>> {
-    let (store, _) = editor.addon::<LineCommentAddon>()?.store.as_ref()?;
-    Some(store.clone())
+fn editor_comment_store(editor: &Editor, cx: &App) -> Option<Entity<CommentStore>> {
+    let options = editor.addon::<LineCommentAddon>()?.comment_options(cx)?;
+    options.comment_store(options.write_store_name()).cloned()
 }
 
 fn show_comments(editor: &mut Editor, cx: &mut Context<Editor>) {
-    let Some(store) = editor_comment_store(editor) else {
+    let Some(addon) = editor.addon::<LineCommentAddon>() else {
+        return;
+    };
+    let Some(options) = addon.comment_options(cx) else {
         let handle = cx.entity().downgrade();
         cx.defer(move |cx| {
             handle.update(cx, connect_store).ok();
         });
         return;
     };
-    let Some(addon) = editor.addon::<LineCommentAddon>() else {
-        return;
-    };
-    let store = store.read(cx);
+    let hide_done = options.hide_done_in_editor;
+    let workspace = editor
+        .workspace()
+        .map(|workspace| workspace.downgrade())
+        .or_else(|| {
+            let project = editor.project()?;
+            let stores = cx
+                .try_global::<ProjectWorkspaces>()?
+                .0
+                .get(&project.entity_id())?;
+            Some(stores.workspace.clone())
+        });
     let snapshot = editor.buffer().read(cx).snapshot(cx);
     let mut blocks = Vec::new();
     let mut target_ranges = Vec::new();
@@ -369,22 +411,39 @@ fn show_comments(editor: &mut Editor, cx: &mut Context<Editor>) {
         let excerpts = snapshot
             .excerpts_for_buffer(buffer.remote_id())
             .collect::<Vec<_>>();
-        for comment in store.comments(&path) {
+        for (store_name, store, comment) in
+            options.visible_comment_stores().flat_map(|(name, store)| {
+                store
+                    .read(cx)
+                    .comments(&path)
+                    .iter()
+                    .map(move |comment| (name, store, comment))
+            })
+        {
+            if hide_done && comment.done {
+                continue;
+            }
             let row = comment.last_line().saturating_sub(1).min(max_row);
             let first_row = comment.line.saturating_sub(1).min(row);
             let start = buffer.anchor_before(Point::new(first_row, 0));
             let end = buffer.anchor_before(Point::new(row, buffer.line_len(row)));
-            let comment_key = (abs_path.clone(), comment.line);
+            let comment_key = (
+                store_name.clone(),
+                abs_path.clone(),
+                comment.line,
+                comment.comment_sequence(),
+            );
             let done = comment.done;
-            let label = (!addon.collapsed_comments.contains(&comment_key))
+            let label = (!addon.folded_comments.contains(&comment_key))
                 .then(|| multiline_comment_label(comment));
             let height = label.as_ref().map_or(1, |label| {
                 u32::try_from(label.split('\n').count()).unwrap_or(u32::MAX)
             });
             let editor = cx.weak_entity();
             let target = CommentTarget {
-                abs_path: comment_key.0,
+                abs_path: comment_key.1,
                 first_line: comment.line,
+                sequence: Some(comment_key.3),
                 last_line: comment.last_line(),
                 revision: None,
             };
@@ -426,14 +485,30 @@ fn show_comments(editor: &mut Editor, cx: &mut Context<Editor>) {
                 let editor = editor.clone();
                 let target = target.clone();
                 let label = label.clone();
+                let store = store.clone();
+                let store_name = store_name.clone();
+                let workspace = workspace.clone();
+                let comment_text = OnceLock::new();
                 blocks.push(BlockProperties {
                     placement: BlockPlacement::Below(anchor),
                     height: Some(height),
                     style: BlockStyle::Sticky,
                     render: Arc::new(move |cx| {
-                        render_comment(label.clone(), done, &editor, anchor, &target, cx)
+                        let text = label.as_ref().map(|label| {
+                            let text = comment_text.get_or_init(|| new_comment_text(label, cx.app));
+                            render_comment_text(text.clone(), &workspace, &target.abs_path, cx)
+                        });
+                        render_comment(
+                            text,
+                            done,
+                            &editor,
+                            anchor,
+                            &target,
+                            (&store_name, &store),
+                            cx,
+                        )
                     }),
-                    priority: 0,
+                    priority: 1,
                 });
             }
         }
@@ -555,6 +630,7 @@ fn diff_comment_target(
     let target = CommentTarget {
         abs_path: path,
         first_line,
+        sequence: None,
         last_line,
         revision,
     };
@@ -582,16 +658,121 @@ fn editor_comment_target(editor: &Editor, range: Range<Anchor>, cx: &App) -> Opt
     Some(CommentTarget {
         abs_path: file.abs_path(cx),
         first_line,
+        sequence: None,
         last_line,
         revision: None,
     })
 }
 
-fn line_comment_at(comments: &[LineComment], line: u32) -> Option<&LineComment> {
+fn line_comment_at(
+    comments: &[LineComment],
+    line: u32,
+    include_done: bool,
+) -> Option<&LineComment> {
     comments
         .iter()
-        .filter(|comment| comment.line <= line && line <= comment.last_line())
-        .max_by_key(|comment| comment.line)
+        .filter(|comment| {
+            (include_done || !comment.done) && comment.line <= line && line <= comment.last_line()
+        })
+        .max_by_key(|comment| (comment.line, comment.comment_sequence()))
+}
+
+fn find_line_comment(comments: &[LineComment], line: u32, sequence: u64) -> Option<&LineComment> {
+    comments
+        .iter()
+        .find(|comment| comment.line == line && comment.comment_sequence() == sequence)
+}
+
+fn fold_selected_comment(editor: &mut Editor, folded: bool, cx: &mut Context<Editor>) {
+    let anchor = editor.selections.newest_anchor().start;
+    let Some(mut target) = editor_comment_target(editor, anchor..anchor, cx) else {
+        return;
+    };
+    let Some(addon) = editor.addon::<LineCommentAddon>() else {
+        return;
+    };
+    let Some(options) = addon.comment_options(cx) else {
+        return;
+    };
+    let path = target.abs_path.to_string_lossy();
+    let Some((store_name, comment)) = options
+        .visible_comment_stores()
+        .filter_map(|(name, store)| {
+            line_comment_at(
+                store.read(cx).comments(&path),
+                target.first_line,
+                !options.hide_done_in_editor,
+            )
+            .map(|comment| (name, comment))
+        })
+        .max_by_key(|(name, _)| *name == options.write_store_name())
+    else {
+        return;
+    };
+    let store_name = store_name.clone();
+    target.first_line = comment.line;
+    target.sequence = Some(comment.comment_sequence());
+    set_line_comment_fold(editor, &store_name, &target, folded, cx);
+}
+
+fn set_line_comment_fold(
+    editor: &mut Editor,
+    store_name: &CommentStoreName,
+    target: &CommentTarget,
+    folded: bool,
+    cx: &mut Context<Editor>,
+) {
+    let Some(addon) = editor.addon_mut::<LineCommentAddon>() else {
+        return;
+    };
+    let Some(sequence) = target.sequence else {
+        return;
+    };
+    let key = (
+        store_name.clone(),
+        target.abs_path.clone(),
+        target.first_line,
+        sequence,
+    );
+    let changed = if folded {
+        addon.folded_comments.insert(key)
+    } else {
+        addon.folded_comments.remove(&key)
+    };
+    if changed {
+        show_comments(editor, cx);
+    }
+}
+
+fn comment_prompt_anchor(editor: &Editor, anchor: Anchor, last_line: u32, cx: &App) -> Anchor {
+    let snapshot = editor.buffer().read(cx).snapshot(cx);
+    let point = anchor.to_point(&snapshot);
+    let Some((buffer, source_point)) = snapshot.point_to_buffer_point(point) else {
+        return anchor;
+    };
+    let row = last_line.saturating_sub(1).min(buffer.max_point().row);
+    let end = Point::new(row, buffer.line_len(row));
+    if let Some((excerpt_buffer, excerpt)) = snapshot.excerpt_containing(anchor..anchor)
+        && buffer.remote_id() == excerpt_buffer.remote_id()
+    {
+        let end = end.min(excerpt.context.end.to_point(buffer));
+        return snapshot
+            .anchor_in_buffer(buffer.anchor_before(end))
+            .unwrap_or(anchor);
+    }
+
+    let row = point
+        .row
+        .saturating_add(end.row.saturating_sub(source_point.row));
+    let projected_end = Point::new(row, end.column);
+    if snapshot
+        .point_to_buffer_point(projected_end)
+        .is_some_and(|(source, point)| source.remote_id() == buffer.remote_id() && point == end)
+    {
+        snapshot.anchor_before(projected_end)
+    } else {
+        anchor
+    }
 }
 
 fn prompt_line_comment(
@@ -601,25 +782,75 @@ fn prompt_line_comment(
     window: &mut Window,
     cx: &mut Context<Editor>,
 ) -> Task<anyhow::Result<()>> {
-    let Some(store) = editor_comment_store(editor) else {
+    let Some(store) = editor_comment_store(editor, cx) else {
         return Task::ready(Err(anyhow::anyhow!("Line comments need a saved workspace")));
     };
+    prompt_store_comment(
+        editor,
+        anchor,
+        target,
+        store,
+        CommentPrompt::Open,
+        window,
+        cx,
+    )
+}
+
+fn prompt_store_comment(
+    editor: &mut Editor,
+    anchor: Anchor,
+    mut target: CommentTarget,
+    store: Entity<CommentStore>,
+    prompt: CommentPrompt,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) -> Task<anyhow::Result<()>> {
     if !store.read(cx).is_loaded() {
         return Task::ready(Err(anyhow::anyhow!("The line comment store is not ready")));
     }
     let path = target.abs_path.to_string_lossy().into_owned();
     let comments = store.read(cx).comments(&path);
-    let original = line_comment_at(comments, target.first_line).cloned();
+    let selected = if let Some(sequence) = target.sequence {
+        let Some(comment) = find_line_comment(comments, target.first_line, sequence) else {
+            return Task::ready(Err(anyhow::anyhow!(
+                "The selected line comment no longer exists"
+            )));
+        };
+        Some(comment)
+    } else {
+        line_comment_at(comments, target.first_line, false)
+    };
+    let original = match prompt {
+        CommentPrompt::Open => selected.cloned(),
+        CommentPrompt::FollowUp => {
+            let Some(comment) = selected.filter(|comment| comment.done) else {
+                return Task::ready(Err(anyhow::anyhow!(
+                    "Mark the line comment done before you add a follow-up"
+                )));
+            };
+            target.revision = comment_revision(&comment.text).map(str::to_owned);
+            None
+        }
+    };
     let mut comment = original.clone().unwrap_or_else(|| LineComment {
         line: target.first_line,
+        sequence: None,
         end_line: (target.last_line > target.first_line).then_some(target.last_line),
         text: String::new(),
         done: false,
         orphaned: false,
         author: Author::Human,
     });
+    let anchor = comment_prompt_anchor(editor, anchor, comment.last_line(), cx);
     let (sender, receiver) = async_channel::bounded(1);
-    editor.show_inline_multiline_prompt(anchor, "Comment…", &comment.text, sender, window, cx);
+    editor.show_inline_multiline_prompt(
+        BlockPlacement::Below(anchor),
+        "Comment…",
+        &comment.text,
+        sender,
+        window,
+        cx,
+    );
     cx.spawn(async move |_, cx| {
         let Ok(Some(text)) = receiver.recv().await else {
             return Ok(());
@@ -633,15 +864,14 @@ fn prompt_line_comment(
                 store
                     .update(cx, |store, cx| store.add_comment(&path, comment, cx))
                     .await
+                    .map(drop)
             };
         };
         store
             .update(cx, |store, cx| {
-                let Some(current) = store
-                    .comments(&path)
-                    .iter()
-                    .find(|current| current.line == comment.line)
-                else {
+                let Some(current) = store.comments(&path).iter().find(|current| {
+                    current.line == comment.line && current.sequence == comment.sequence
+                }) else {
                     return Task::ready(Err(anyhow::anyhow!(
                         "The edited line comment no longer exists"
                     )));
@@ -653,13 +883,16 @@ fn prompt_line_comment(
                     )));
                 }
                 comment.done = current.done;
-                if comment.text.is_empty() {
-                    store.remove(&path, comment.line, cx)
-                } else {
-                    store.upsert(&path, comment, cx)
-                }
+                store.save_comment_change(
+                    &path,
+                    comment.line,
+                    Some(original),
+                    (!comment.text.is_empty()).then_some(comment),
+                    cx,
+                )
             })
             .await
+            .map(drop)
     })
 }
 
@@ -709,6 +942,7 @@ fn comment_done_icon(done: bool) -> (IconName, &'static str) {
 
 fn update_comment_done(
     editor: &WeakEntity<Editor>,
+    store: &Entity<CommentStore>,
     target: &CommentTarget,
     done: bool,
     window: &mut Window,
@@ -716,101 +950,203 @@ fn update_comment_done(
 ) {
     editor
         .update(cx, |editor, cx| {
-            if let Some(store) = editor_comment_store(editor) {
-                let task = store.update(cx, |store, cx| {
-                    store.set_comment_done(
-                        &target.abs_path.to_string_lossy(),
-                        target.first_line,
-                        done,
-                        cx,
-                    )
-                });
-                editor.detach_and_notify_err(task, window, cx);
-            }
+            let task = store.update(cx, |store, cx| {
+                store.set_comment_done(
+                    &target.abs_path.to_string_lossy(),
+                    target.first_line,
+                    target.sequence,
+                    done,
+                    cx,
+                )
+            });
+            editor.detach_and_notify_err(task, window, cx);
         })
         .ok();
 }
 
-fn open_line_comment_entry(
+fn line_comment_menu_entries(
     menu: ContextMenu,
     editor: WeakEntity<Editor>,
     anchor: Anchor,
     target: CommentTarget,
+    store: &Entity<CommentStore>,
+    cx: &App,
 ) -> ContextMenu {
-    menu.entry(
-        "Open Line Comment",
-        Some(Box::new(OpenLineComment)),
-        move |window, cx| {
+    let label = if target.sequence.is_some() {
+        "Edit Line Comment"
+    } else {
+        "Open Line Comment"
+    };
+    let path = target.abs_path.to_string_lossy().into_owned();
+    let comment = target.sequence.and_then(|sequence| {
+        find_line_comment(store.read(cx).comments(&path), target.first_line, sequence)
+    });
+    let prompt_entry = |menu: ContextMenu, label, prompt| {
+        let editor = editor.clone();
+        let target = target.clone();
+        let store = store.clone();
+        menu.entry(label, None, move |window, cx| {
             editor
                 .update(cx, |editor, cx| {
-                    let task = prompt_line_comment(editor, anchor, target.clone(), window, cx);
+                    let task = prompt_store_comment(
+                        editor,
+                        anchor,
+                        target.clone(),
+                        store.clone(),
+                        prompt,
+                        window,
+                        cx,
+                    );
                     editor.detach_and_notify_err(task, window, cx);
                 })
                 .ok();
-        },
-    )
+        })
+    };
+    let menu = if comment.is_some_and(|comment| {
+        comment.done
+            && !store
+                .read(cx)
+                .comments(&path)
+                .iter()
+                .any(|other| other.line == comment.line && !other.done)
+    }) {
+        prompt_entry(menu, "Add Follow-up", CommentPrompt::FollowUp)
+    } else {
+        menu
+    };
+    let menu = prompt_entry(menu, label, CommentPrompt::Open);
+    let Some(comment) = comment else {
+        return menu;
+    };
+    let original = comment.clone();
+    let store = store.clone();
+    menu.entry("Delete Line Comment", None, move |window, cx| {
+        editor
+            .update(cx, |editor, cx| {
+                let task = store.update(cx, |store, cx| {
+                    store.save_comment_change(
+                        &path,
+                        original.line,
+                        Some(original.clone()),
+                        None,
+                        cx,
+                    )
+                });
+                editor.detach_and_notify_err(task, window, cx);
+            })
+            .ok();
+    })
+}
+
+fn fold_line_comment_entry(
+    menu: ContextMenu,
+    editor: WeakEntity<Editor>,
+    store_name: &CommentStoreName,
+    target: &CommentTarget,
+    folded: bool,
+) -> ContextMenu {
+    let label = if folded {
+        "Unfold Line Comment"
+    } else {
+        "Fold Line Comment"
+    };
+    let target = target.clone();
+    let store_name = store_name.clone();
+    menu.entry(label, None, move |_, cx| {
+        editor
+            .update(cx, |editor, cx| {
+                set_line_comment_fold(editor, &store_name, &target, !folded, cx);
+            })
+            .ok();
+    })
 }
 
 fn render_comment(
-    label: Option<SharedString>,
+    text: Option<AnyElement>,
     done: bool,
     editor: &WeakEntity<Editor>,
     anchor: Anchor,
     target: &CommentTarget,
+    (store_name, store): (&CommentStoreName, &Entity<CommentStore>),
     cx: &mut BlockContext,
 ) -> AnyElement {
-    let toggle_editor = editor.clone();
-    let edit_editor = editor.clone();
-    let comment_key = (target.abs_path.clone(), target.first_line);
+    let done_editor = editor.clone();
+    let fold_editor = editor.clone();
+    let menu_editor = editor.clone();
+    let store = store.clone();
+    let done_store = store.clone();
+    let store_name = store_name.clone();
+    let fold_store_name = store_name.clone();
     let target = target.clone();
-    let expanded = label.is_some();
-    let (icon, tooltip) = comment_done_icon(done);
+    let folded = text.is_none();
+    let gutter = cx.margins.gutter;
+    let (icon, done_action) = comment_done_icon(done);
     let done_target = target.clone();
     let button = IconButton::new("toggle-line-comment", icon)
         .icon_size(IconSize::XSmall)
         .size(ButtonSize::None)
         .icon_color(Color::Warning)
-        .aria_label(tooltip)
-        .tooltip(Tooltip::text(tooltip))
+        .aria_label(done_action)
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
-            update_comment_done(&toggle_editor, &done_target, !done, window, cx);
+            update_comment_done(&done_editor, &done_store, &done_target, !done, window, cx);
+        });
+    let fold_target = target.clone();
+    let fold = Disclosure::new("line-comment-fold", !folded)
+        .toggle_state(folded)
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            fold_editor
+                .update(cx, |editor, cx| {
+                    set_line_comment_fold(editor, &fold_store_name, &fold_target, !folded, cx);
+                })
+                .ok();
         });
     let menu = right_click_menu(cx.block_id)
         .trigger(move |_, _, _| {
-            div()
-                .debug_selector(|| "toggle-line-comment".to_string())
-                .child(button)
+            h_flex()
+                .child(
+                    div()
+                        .debug_selector(move || {
+                            if done {
+                                "done-line-comment"
+                            } else {
+                                "open-line-comment"
+                            }
+                            .to_string()
+                        })
+                        .child(button),
+                )
+                .child(
+                    h_flex()
+                        .debug_selector(move || {
+                            if folded {
+                                "unfold-line-comment"
+                            } else {
+                                "fold-line-comment"
+                            }
+                            .to_string()
+                        })
+                        .min_w(gutter.fold_area_width())
+                        .justify_center()
+                        .child(fold),
+                )
         })
         .menu(move |window, cx| {
-            let editor = edit_editor.clone();
+            let editor = menu_editor.clone();
             let target = target.clone();
-            let collapse_editor = editor.clone();
-            let comment_key = comment_key.clone();
-            ContextMenu::build(window, cx, move |menu, _, _| {
-                open_line_comment_entry(menu, editor, anchor, target).entry(
-                    if expanded {
-                        "Collapse Line Comment"
-                    } else {
-                        "Expand Line Comment"
-                    },
-                    None,
-                    move |_, cx| {
-                        collapse_editor
-                            .update(cx, |editor, cx| {
-                                if let Some(addon) = editor.addon_mut::<LineCommentAddon>() {
-                                    if !addon.collapsed_comments.remove(&comment_key) {
-                                        addon.collapsed_comments.insert(comment_key.clone());
-                                    }
-                                    show_comments(editor, cx);
-                                }
-                            })
-                            .ok();
-                    },
-                )
+            ContextMenu::build(window, cx, |menu, _, cx| {
+                let menu = line_comment_menu_entries(
+                    menu.header(store_name.to_string()),
+                    editor.clone(),
+                    anchor,
+                    target.clone(),
+                    &store,
+                    cx,
+                );
+                fold_line_comment_entry(menu, editor, &store_name, &target, folded)
             })
         });
-    let gutter = cx.margins.gutter;
     let line_height = cx.line_height;
     h_flex()
         .w_full()
@@ -821,30 +1157,10 @@ fn render_comment(
                 .h(line_height)
                 .flex_shrink_0()
                 .when(gutter.width > gpui::Pixels::ZERO, |gutter_slot| {
-                    gutter_slot
-                        .w(gutter.full_width())
-                        .pr(gutter.right_padding + gpui::px(2.))
-                        .justify_end()
+                    gutter_slot.w(gutter.full_width()).justify_end()
                 })
                 .child(menu),
         )
-        .when_some(label, |row, label| {
-            row.child(
-                v_flex()
-                    .font(cx.editor_style.text.font())
-                    .text_size(cx.editor_style.text.font_size)
-                    .text_color(cx.editor_style.text.color)
-                    .line_height(line_height)
-                    .flex_1()
-                    .min_w_0()
-                    .children(label.split('\n').map(move |line| {
-                        div()
-                            .w_full()
-                            .min_h(line_height)
-                            .whitespace_normal()
-                            .child(SharedString::from(line.trim_end_matches('\r')))
-                    })),
-            )
-        })
+        .children(text)
         .into_any_element()
 }

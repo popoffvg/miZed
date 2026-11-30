@@ -9,8 +9,8 @@ use ui::{HighlightedLabel, ListItem, ListItemSpacing, prelude::*};
 use workspace::{Workspace, notifications::NotifyTaskExt as _};
 
 use crate::{
-    CommentStore, LineComment, ListLineComments, ProjectWorkspaces, comment_label,
-    workspace_comment_store,
+    CommentStoreName, LineComment, ListLineComments, WorkspaceCommentOptions, comment_label,
+    comment_store_selection,
 };
 
 pub(crate) fn list_line_comments(
@@ -26,18 +26,15 @@ pub(crate) fn list_line_comments(
     let Some(workspace_id) = workspace.database_id() else {
         return;
     };
-    let Some(selection) = cx
-        .try_global::<ProjectWorkspaces>()
-        .and_then(|workspaces| workspaces.0.get(&project.entity_id()))
-        .map(|stores| stores.selection.clone())
-    else {
+    let Some(selection) = comment_store_selection(&project, cx) else {
         return;
     };
-    let store = workspace_comment_store(workspace_id, &selection, &project, cx);
+    let fs = project.read(cx).fs().clone();
+    selection.update(cx, |options, cx| options.connect(workspace_id, fs, cx));
     let workspace_handle = cx.weak_entity();
     workspace.toggle_modal(window, cx, move |window, cx| {
         cx.observe_in(
-            &store,
+            &selection,
             window,
             |picker: &mut Picker<LineCommentPicker>, _, window, cx| {
                 picker.refresh(window, cx);
@@ -46,7 +43,7 @@ pub(crate) fn list_line_comments(
         .detach();
         let delegate = LineCommentPicker {
             workspace: workspace_handle,
-            store,
+            selection,
             matches: Vec::new(),
             selected_index: 0,
         };
@@ -56,8 +53,10 @@ pub(crate) fn list_line_comments(
 }
 
 pub(crate) struct LineCommentMatch {
+    pub(crate) store: CommentStoreName,
     pub(crate) path: PathBuf,
     pub(crate) line: u32,
+    pub(crate) sequence: u64,
     pub(crate) text: SharedString,
     pub(crate) done: bool,
     label: SharedString,
@@ -65,23 +64,34 @@ pub(crate) struct LineCommentMatch {
 }
 
 pub(crate) fn match_line_comments(
-    store: &CommentStore,
+    options: &WorkspaceCommentOptions,
     query: &str,
     label: fn(&LineComment) -> SharedString,
+    cx: &App,
 ) -> Vec<LineCommentMatch> {
-    let locations: Vec<_> = store.all_comments().collect();
+    let locations: Vec<_> = options
+        .visible_comment_stores()
+        .flat_map(|(name, store)| {
+            store
+                .read(cx)
+                .all_comments()
+                .map(move |(path, comment)| (name, path, comment))
+        })
+        .collect();
     let candidates: Vec<_> = locations
         .iter()
         .enumerate()
-        .map(|(index, (_, comment))| StringMatchCandidate::new(index, label(comment)))
+        .map(|(index, (_, _, comment))| StringMatchCandidate::new(index, label(comment)))
         .collect();
     match_strings(&candidates, query, Default::default())
         .into_iter()
         .filter_map(|matched| {
-            let &(path, comment) = locations.get(matched.candidate_id)?;
+            let &(store, path, comment) = locations.get(matched.candidate_id)?;
             Some(LineCommentMatch {
+                store: store.clone(),
                 path: path.into(),
                 line: comment.line,
+                sequence: comment.comment_sequence(),
                 text: comment.text.as_str().into(),
                 done: comment.done,
                 label: matched.string,
@@ -119,10 +129,15 @@ impl LineCommentMatch {
                     .min_w_0()
                     .child(self.highlighted_comment().truncate())
                     .child(
-                        Label::new(format!("{}:{}", self.path.display(), self.line))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .truncate_start(),
+                        Label::new(format!(
+                            "{}:{} · {}",
+                            self.path.display(),
+                            self.line,
+                            self.store
+                        ))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .truncate_start(),
                     ),
             )
     }
@@ -156,7 +171,7 @@ pub(crate) fn open_comment_location<T: 'static>(
 
 struct LineCommentPicker {
     workspace: WeakEntity<Workspace>,
-    store: Entity<CommentStore>,
+    selection: Entity<WorkspaceCommentOptions>,
     matches: Vec<LineCommentMatch>,
     selected_index: usize,
 }
@@ -190,7 +205,7 @@ impl PickerDelegate for LineCommentPicker {
         _: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
-        self.matches = match_line_comments(self.store.read(cx), &query, comment_label);
+        self.matches = match_line_comments(self.selection.read(cx), &query, comment_label, cx);
         self.selected_index = 0;
         Task::ready(())
     }

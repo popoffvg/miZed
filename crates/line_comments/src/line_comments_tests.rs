@@ -5,8 +5,8 @@ use std::{
 
 use editor::{
     Editor, MultiBuffer, PathKey,
-    actions::{Backspace, Newline, NewlineBelow, SelectAll},
-    display_map::{Block, BlockId},
+    actions::{Backspace, NewlineBelow, SelectAll},
+    display_map::{Block, BlockId, BlockPlacement, DisplayRow},
     test::editor_content_with_blocks,
 };
 use fs::{FakeFs, Fs as _};
@@ -21,8 +21,8 @@ use util::path;
 use workspace::MultiWorkspace;
 
 use crate::{
-    Author, CommentStoreName, LineComment, ListLineComments, OpenLineComment,
-    SelectLineCommentStore, comment_store::STORE_VERSION,
+    Author, CommentStoreName, FoldLineComment, LineComment, ListLineComments, OpenLineComment,
+    SelectLineCommentStore, UnfoldLineComment, comment_store::STORE_VERSION,
     comment_store_path::line_comment_store_path,
 };
 
@@ -97,14 +97,15 @@ pub(super) async fn open_file(
 #[gpui::test(iterations = 12)]
 async fn test_overlapping_comment_saves_keep_both_comments(cx: &mut TestAppContext) {
     let (fs, editor, store_path, mut cx) = open_file(FILE, None, cx).await;
-    let store = editor.read_with(&cx, |editor, _| {
-        crate::editor_comment_store(editor).unwrap()
+    let store = editor.read_with(&cx, |editor, cx| {
+        crate::editor_comment_store(editor, cx).unwrap()
     });
     let (first, second) = store.update(&mut cx, |store, cx| {
         let add = |store: &mut crate::CommentStore, line, cx: &mut gpui::Context<_>| {
             store.add_comment(
                 FILE,
                 LineComment {
+                    sequence: None,
                     line,
                     end_line: None,
                     text: line.to_string(),
@@ -139,8 +140,8 @@ async fn test_overlapping_comment_saves_keep_both_comments(cx: &mut TestAppConte
 async fn test_done_comment_retries_after_save_failure(cx: &mut TestAppContext) {
     let (fs, editor, store_path, mut cx) =
         open_file(FILE, Some(json!([{ "line": 1, "text": "review" }])), cx).await;
-    let store = editor.read_with(&cx, |editor, _| {
-        crate::editor_comment_store(editor).unwrap()
+    let store = editor.read_with(&cx, |editor, cx| {
+        crate::editor_comment_store(editor, cx).unwrap()
     });
     let original = fs.load(&store_path).await.unwrap();
     fs.pause_events();
@@ -149,7 +150,9 @@ async fn test_done_comment_retries_after_save_failure(cx: &mut TestAppContext) {
         .unwrap();
     fs.create_dir(&store_path).await.unwrap();
     let save = |cx: &mut VisualTestContext| {
-        store.update(cx, |store, cx| store.set_comment_done(FILE, 1, true, cx))
+        store.update(cx, |store, cx| {
+            store.set_comment_done(FILE, 1, None, true, cx)
+        })
     };
     assert!(save(&mut cx).await.is_err());
     fs.remove_dir(&store_path, Default::default())
@@ -168,8 +171,8 @@ async fn test_done_comment_retries_after_save_failure(cx: &mut TestAppContext) {
 async fn test_comment_save_preserves_external_changes_before_reload(cx: &mut TestAppContext) {
     let (fs, editor, store_path, mut cx) =
         open_file(FILE, Some(json!([{ "line": 1, "text": "review" }])), cx).await;
-    let store = editor.read_with(&cx, |editor, _| {
-        crate::editor_comment_store(editor).unwrap()
+    let store = editor.read_with(&cx, |editor, cx| {
+        crate::editor_comment_store(editor, cx).unwrap()
     });
     fs.pause_events();
     fs.atomic_write(
@@ -183,7 +186,7 @@ async fn test_comment_save_preserves_external_changes_before_reload(cx: &mut Tes
     .unwrap();
     store
         .update(&mut cx, |store, cx| {
-            store.set_comment_done(FILE, 1, true, cx)
+            store.set_comment_done(FILE, 1, None, true, cx)
         })
         .await
         .unwrap();
@@ -314,17 +317,130 @@ async fn test_inline_comment_wraps_at_editor_width(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_inline_comment_copies_text_and_opens_file_reference(cx: &mut TestAppContext) {
+    let text = "**Select this**\na.rs:3:2";
+    let (_, editor, _, mut cx) =
+        open_file(FILE, Some(json!([{ "line": 1, "text": text }])), cx).await;
+    let bounds = cx.debug_bounds("line-comment-text").unwrap();
+    let start = bounds.origin + gpui::point(gpui::px(1.), bounds.size.height / 4.);
+    let end = gpui::point(
+        bounds.center().x,
+        bounds.origin.y + bounds.size.height * 0.75,
+    );
+    cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
+    cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+    cx.dispatch_action(markdown::Copy);
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(text.to_string())
+    );
+
+    let link = gpui::point(start.x + gpui::px(4.), end.y);
+    cx.simulate_click(link, Default::default());
+    cx.run_until_parked();
+    editor.update(&mut cx, |editor, cx| {
+        let snapshot = editor.display_snapshot(cx);
+        assert_eq!(
+            editor.selections.newest::<Point>(&snapshot).head(),
+            Point::new(2, 1)
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_gutter_menu_deletes_the_selected_comment(cx: &mut TestAppContext) {
+    let (fs, editor, store_path, mut cx) = open_file(
+        FILE,
+        Some(json!([
+            { "line": 1, "sequence": 1, "text": "keep", "done": true },
+            { "line": 1, "sequence": 2, "text": "delete" },
+        ])),
+        cx,
+    )
+    .await;
+    let gutter = editor.read_with(&cx, |editor, _| {
+        editor.last_bounds().unwrap().origin + gpui::point(gpui::px(4.), gpui::px(5.))
+    });
+    cx.simulate_mouse_down(gutter, MouseButton::Right, Default::default());
+    cx.simulate_mouse_up(gutter, MouseButton::Right, Default::default());
+    cx.run_until_parked();
+    let delete = cx.debug_bounds("MENU_ITEM-Delete Line Comment").unwrap();
+    cx.simulate_click(delete.center(), Default::default());
+    cx.run_until_parked();
+
+    let saved = stored_comments(&fs, &store_path).await;
+    let comments = saved["files"][FILE].as_array().unwrap();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0]["text"], "keep");
+    assert_eq!(
+        editor_content_with_blocks(&editor, &mut cx),
+        "one\n§ keep\ntwo\nthree\nfour"
+    );
+}
+
+#[gpui::test]
+async fn test_comment_fold_chevron_and_actions(cx: &mut TestAppContext) {
+    let (_, editor, _, mut cx) = open_file(
+        FILE,
+        Some(json!([{ "line": 1, "end_line": 2, "text": "review\nthese lines" }])),
+        cx,
+    )
+    .await;
+    let assert_expanded = |cx: &mut VisualTestContext| {
+        assert!(editor_content_with_blocks(&editor, cx).contains("§ review\n§ these lines"));
+    };
+    let assert_folded = |cx: &mut VisualTestContext| {
+        let content = editor_content_with_blocks(&editor, cx);
+        assert!(content.contains("one\ntwo\n§"));
+        assert!(!content.contains("review"));
+        assert!(!content.contains("these lines"));
+        assert!(cx.debug_bounds("open-line-comment").is_some());
+    };
+
+    assert_expanded(&mut cx);
+    let fold = cx.debug_bounds("fold-line-comment").unwrap();
+    cx.simulate_click(fold.center(), Default::default());
+    cx.run_until_parked();
+    assert_folded(&mut cx);
+
+    let unfold = cx.debug_bounds("unfold-line-comment").unwrap();
+    cx.simulate_click(unfold.center(), Default::default());
+    cx.run_until_parked();
+    assert_expanded(&mut cx);
+
+    editor.update_in(&mut cx, |editor, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx);
+    });
+    cx.dispatch_action(FoldLineComment);
+    cx.run_until_parked();
+    assert_folded(&mut cx);
+    cx.dispatch_action(UnfoldLineComment);
+    cx.run_until_parked();
+    assert_expanded(&mut cx);
+
+    let icon = cx.debug_bounds("open-line-comment").unwrap().center();
+    cx.simulate_mouse_down(icon, MouseButton::Right, Default::default());
+    cx.simulate_mouse_up(icon, MouseButton::Right, Default::default());
+    cx.run_until_parked();
+    let fold = cx.debug_bounds("MENU_ITEM-Fold Line Comment").unwrap();
+    cx.simulate_click(fold.center(), Default::default());
+    cx.run_until_parked();
+    assert_folded(&mut cx);
+}
+
+#[gpui::test]
 async fn test_comment_icon_toggles_and_its_menu_edits(cx: &mut TestAppContext) {
     let (fs, editor, store_path, mut cx) =
         open_file(FILE, Some(json!([{ "line": 3, "text": "rename" }])), cx).await;
     assert!(editor_content_with_blocks(&editor, &mut cx).contains("§ rename"));
 
-    let icon = |cx: &mut VisualTestContext| {
-        cx.debug_bounds("toggle-line-comment")
+    let icon = |cx: &mut VisualTestContext, selector| {
+        cx.debug_bounds(selector)
             .expect("The comment icon must remain visible")
             .center()
     };
-    let position = icon(&mut cx);
+    let position = icon(&mut cx, "open-line-comment");
     cx.simulate_click(position, Default::default());
     cx.run_until_parked();
     assert_eq!(
@@ -333,7 +449,7 @@ async fn test_comment_icon_toggles_and_its_menu_edits(cx: &mut TestAppContext) {
     );
     assert!(editor_content_with_blocks(&editor, &mut cx).contains("§ rename"));
 
-    let position = icon(&mut cx);
+    let position = icon(&mut cx, "done-line-comment");
     cx.simulate_click(position, Default::default());
     cx.run_until_parked();
     assert!(
@@ -343,13 +459,38 @@ async fn test_comment_icon_toggles_and_its_menu_edits(cx: &mut TestAppContext) {
     );
     assert!(editor_content_with_blocks(&editor, &mut cx).contains("§ rename"));
 
-    let position = icon(&mut cx);
+    let position = icon(&mut cx, "open-line-comment");
+    cx.simulate_click(position, Default::default());
+    cx.run_until_parked();
+    let store = editor.read_with(&cx, |editor, cx| {
+        crate::editor_comment_store(editor, cx).unwrap()
+    });
+    store
+        .update(&mut cx, |store, cx| {
+            store.add_comment(
+                FILE,
+                LineComment {
+                    line: 3,
+                    sequence: None,
+                    end_line: None,
+                    text: "follow up".into(),
+                    done: false,
+                    orphaned: false,
+                    author: Author::Human,
+                },
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let position = icon(&mut cx, "done-line-comment");
     cx.simulate_mouse_move(position, None, Default::default());
     cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
     cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
     cx.run_until_parked();
     let edit = cx
-        .debug_bounds("MENU_ITEM-Open Line Comment")
+        .debug_bounds("MENU_ITEM-Edit Line Comment")
         .expect("The comment menu must contain an edit action");
     cx.simulate_click(edit.center(), Default::default());
     cx.run_until_parked();
@@ -357,10 +498,20 @@ async fn test_comment_icon_toggles_and_its_menu_edits(cx: &mut TestAppContext) {
     cx.simulate_input("renamed");
     cx.dispatch_action(NewlineBelow);
     cx.run_until_parked();
-    assert_eq!(
-        stored_comments(&fs, &store_path).await["files"][FILE][0]["text"],
-        "renamed"
-    );
+    let saved = stored_comments(&fs, &store_path).await;
+    assert_eq!(saved["files"][FILE][0]["text"], "follow up");
+    assert_eq!(saved["files"][FILE][1]["text"], "renamed");
+    assert_eq!(saved["files"][FILE][1]["done"], true);
+
+    let position = icon(&mut cx, "done-line-comment");
+    cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
+    cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
+    cx.run_until_parked();
+    let delete = cx.debug_bounds("MENU_ITEM-Delete Line Comment").unwrap();
+    cx.simulate_click(delete.center(), Default::default());
+    cx.run_until_parked();
+    let updated = stored_comments(&fs, &store_path).await;
+    assert_eq!(updated["files"][FILE], json!([saved["files"][FILE][0]]));
 }
 
 #[gpui::test]
@@ -414,6 +565,25 @@ async fn test_prompt_writes_changes_and_deletes_a_comment(cx: &mut TestAppContex
             window.focus(&editor.focus_handle(cx), cx);
         });
     };
+    let assert_prompt_above_comments = |cx: &mut VisualTestContext| {
+        editor.update(cx, |editor, cx| {
+            use editor::ToPoint as _;
+            let display = editor.display_snapshot(cx);
+            let comment_blocks = &editor.addon::<crate::LineCommentAddon>().unwrap().block_ids;
+            let prompt = display
+                .blocks_in_range(DisplayRow(0)..DisplayRow(u32::MAX))
+                .find_map(|(_, block)| match block {
+                    Block::Custom(block) => Some(block),
+                    _ => None,
+                })
+                .expect("The comment prompt must be visible");
+            assert!(!comment_blocks.contains(&prompt.id));
+            let BlockPlacement::Below(anchor) = prompt.placement else {
+                panic!("The comment prompt must be below the target");
+            };
+            assert_eq!(anchor.to_point(display.buffer_snapshot()), Point::new(2, 5));
+        });
+    };
     let submit = |text: &str, cx: &mut VisualTestContext| {
         cx.run_until_parked();
         cx.dispatch_action(SelectAll);
@@ -430,6 +600,7 @@ async fn test_prompt_writes_changes_and_deletes_a_comment(cx: &mut TestAppContex
 
     select_lines(Point::new(1, 0)..Point::new(3, 0), &mut cx);
     cx.dispatch_action(OpenLineComment);
+    assert_prompt_above_comments(&mut cx);
     submit("rename\nwith reason", &mut cx);
     assert_eq!(
         stored_comments(&fs, &store_path).await,
@@ -451,12 +622,12 @@ async fn test_prompt_writes_changes_and_deletes_a_comment(cx: &mut TestAppContex
         assert_eq!(targets, [Point::new(1, 0)..Point::new(2, 5)]);
     });
 
-    let store = editor.read_with(&cx, |editor, _| {
-        crate::editor_comment_store(editor).unwrap()
+    let store = editor.read_with(&cx, |editor, cx| {
+        crate::editor_comment_store(editor, cx).unwrap()
     });
     store
         .update(&mut cx, |store, cx| {
-            store.set_comment_done(FILE, 2, true, cx)
+            store.set_comment_done(FILE, 2, None, true, cx)
         })
         .await
         .unwrap();
@@ -465,26 +636,38 @@ async fn test_prompt_writes_changes_and_deletes_a_comment(cx: &mut TestAppContex
         true
     );
 
-    select_lines(Point::new(2, 0)..Point::new(2, 0), &mut cx);
+    select_lines(Point::new(1, 0)..Point::new(3, 0), &mut cx);
     cx.dispatch_action(OpenLineComment);
+    assert_prompt_above_comments(&mut cx);
     cx.run_until_parked();
+    cx.simulate_input("follow up");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
+    let saved = stored_comments(&fs, &store_path).await;
+    let comments = saved["files"][FILE].as_array().unwrap();
+    assert_eq!(comments.len(), 2);
+    assert_eq!(comments[0]["text"], "follow up");
+    assert_eq!(comments[1]["text"], "rename\nwith reason");
+    assert_eq!(comments[1]["done"], true);
     assert_eq!(
-        stored_comments(&fs, &store_path).await["files"][FILE][0]["text"],
-        "rename\nwith reason"
+        editor_content_with_blocks(&editor, &mut cx),
+        "one\ntwo\nthree\n§ follow up\n§ rename\n§ with reason\nfour"
     );
 
+    select_lines(Point::new(2, 0)..Point::new(2, 0), &mut cx);
     cx.dispatch_action(OpenLineComment);
     submit("keep", &mut cx);
-    assert_eq!(
-        stored_comments(&fs, &store_path).await["files"][FILE][0],
-        json!({ "line": 2, "end_line": 3, "text": "keep", "done": true, "orphaned": false, "author": "human" }),
-    );
+    let saved = stored_comments(&fs, &store_path).await;
+    assert_eq!(saved["files"][FILE][0]["text"], "keep");
+    cx.dispatch_action(OpenLineComment);
+    submit("", &mut cx);
+    let saved = stored_comments(&fs, &store_path).await;
+    assert_eq!(saved["files"][FILE].as_array().unwrap().len(), 1);
+    assert_eq!(saved["files"][FILE][0], comments[1]);
 
     store
         .update(&mut cx, |store, cx| {
-            store.set_comment_done(FILE, 2, false, cx)
+            store.set_comment_done(FILE, 2, None, false, cx)
         })
         .await
         .unwrap();
@@ -515,46 +698,94 @@ async fn test_prompt_writes_changes_and_deletes_a_comment(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-async fn test_named_comment_store_keeps_separate_comments(cx: &mut TestAppContext) {
+async fn test_comment_store_filter_keeps_the_write_store(cx: &mut TestAppContext) {
     let (fs, editor, default_path, mut cx) = open_file(
         FILE,
         Some(json!([{ "line": 1, "text": "default comment" }])),
         cx,
     )
     .await;
-    editor.update_in(&mut cx, |editor, window, cx| {
-        window.focus(&editor.focus_handle(cx), cx);
+    let options = editor.read_with(&cx, |editor, cx| {
+        crate::comment_store_selection(editor.project().unwrap(), cx).unwrap()
     });
-    let select_store = |name: &str, cx: &mut VisualTestContext| {
-        cx.dispatch_action(SelectLineCommentStore);
-        cx.run_until_parked();
-        cx.dispatch_action(SelectAll);
-        cx.simulate_input(name);
-        cx.dispatch_action(Newline);
-        cx.run_until_parked();
-    };
-
-    select_store("review", &mut cx);
-    assert!(!editor_content_with_blocks(&editor, &mut cx).contains("default comment"));
-    cx.dispatch_action(OpenLineComment);
-    cx.run_until_parked();
-    cx.simulate_input("review comment");
-    cx.dispatch_action(NewlineBelow);
-    cx.run_until_parked();
-    assert!(editor_content_with_blocks(&editor, &mut cx).contains("review comment"));
-
+    let review: CommentStoreName = "review".parse().unwrap();
     let named_path = default_path.with_extension("").join("store-review.json");
-    assert_eq!(
-        stored_comments(&fs, &named_path).await["files"][FILE][0]["text"],
-        "review comment"
-    );
-    select_store("default", &mut cx);
+    fs.atomic_write(
+        named_path.clone(),
+        store_text(
+            json!([{ "line": 1, "text": "agent explanation", "done": true, "author": "agent" }]),
+        ),
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
     let content = editor_content_with_blocks(&editor, &mut cx);
     assert!(content.contains("default comment"));
-    assert!(!content.contains("review comment"));
+    assert!(content.contains("agent explanation"));
+    options.read_with(&cx, |options, _| {
+        assert_eq!(options.write_store_name(), &CommentStoreName::default());
+    });
 
-    select_store("review", &mut cx);
-    assert!(editor_content_with_blocks(&editor, &mut cx).contains("review comment"));
+    options.update(&mut cx, |options, cx| {
+        options.visible_stores = Some([review.clone()].into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(!editor_content_with_blocks(&editor, &mut cx).contains("default comment"));
+    let position = cx.debug_bounds("done-line-comment").unwrap().center();
+    cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
+    cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
+    cx.run_until_parked();
+    let follow_up = cx.debug_bounds("MENU_ITEM-Add Follow-up").unwrap().center();
+    cx.simulate_click(follow_up, Default::default());
+    cx.run_until_parked();
+    cx.simulate_input("follow-up question");
+    cx.dispatch_action(NewlineBelow);
+    cx.run_until_parked();
+    let saved = stored_comments(&fs, &named_path).await;
+    assert_eq!(saved["files"][FILE][0]["text"], "follow-up question");
+    assert_eq!(saved["files"][FILE][0]["author"], "human");
+    assert_eq!(saved["files"][FILE][1]["text"], "agent explanation");
+    assert_eq!(saved["files"][FILE][1]["done"], true);
+
+    editor.update_in(&mut cx, |editor, window, cx| {
+        editor.change_selections(Default::default(), window, cx, |selections| {
+            selections.select_ranges([Point::new(2, 0)..Point::new(2, 0)]);
+        });
+        window.focus(&editor.focus_handle(cx), cx);
+    });
+    cx.dispatch_action(OpenLineComment);
+    cx.run_until_parked();
+    cx.simulate_input("default question");
+    cx.dispatch_action(NewlineBelow);
+    cx.run_until_parked();
+    assert_eq!(
+        stored_comments(&fs, &default_path).await["files"][FILE][1]["text"],
+        "default question"
+    );
+    assert_eq!(saved, stored_comments(&fs, &named_path).await);
+
+    cx.dispatch_action(SelectLineCommentStore);
+    cx.run_until_parked();
+    cx.simulate_input("review");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let confirm = cx.build_action("menu::Confirm", None).unwrap();
+        window.dispatch_action(confirm, cx);
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(OpenLineComment);
+    cx.run_until_parked();
+    cx.simulate_input("review question");
+    cx.dispatch_action(NewlineBelow);
+    cx.run_until_parked();
+    assert_eq!(
+        stored_comments(&fs, &named_path).await["files"][FILE][2]["text"],
+        "review question"
+    );
+    let content = editor_content_with_blocks(&editor, &mut cx);
+    assert!(content.contains("review question"));
+    assert!(!content.contains("default question"));
 }
 
 #[gpui::test]

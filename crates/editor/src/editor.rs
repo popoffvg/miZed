@@ -8999,24 +8999,31 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_inline_prompt(anchor, (placeholder, value), false, sender, window, cx);
+        self.show_inline_prompt(
+            BlockPlacement::Above(anchor),
+            (placeholder, value),
+            false,
+            sender,
+            window,
+            cx,
+        );
     }
 
     pub fn show_inline_multiline_prompt(
         &mut self,
-        anchor: Anchor,
+        placement: BlockPlacement<Anchor>,
         placeholder: &str,
         value: &str,
         sender: project::lsp_store::InlineInputResponder,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_inline_prompt(anchor, (placeholder, value), true, sender, window, cx);
+        self.show_inline_prompt(placement, (placeholder, value), true, sender, window, cx);
     }
 
     fn show_inline_prompt(
         &mut self,
-        anchor: Anchor,
+        placement: BlockPlacement<Anchor>,
         text: (&str, &str),
         multiline: bool,
         sender: project::lsp_store::InlineInputResponder,
@@ -9044,9 +9051,15 @@ impl Editor {
         });
         let parent = cx.weak_entity();
         let field = input.clone();
+        let autoscroll = match &placement {
+            BlockPlacement::Below(anchor) => {
+                inline_input::reveal_block_below(*anchor, &self.buffer.read(cx).snapshot(cx))
+            }
+            _ => Autoscroll::fit(),
+        };
         self.insert_blocks(
             [BlockProperties {
-                placement: BlockPlacement::Above(anchor),
+                placement,
                 height: Some(height),
                 style: BlockStyle::Sticky,
                 priority: 0,
@@ -9125,7 +9138,7 @@ impl Editor {
                         .into_any_element()
                 }),
             }],
-            Some(Autoscroll::fit()),
+            Some(autoscroll),
             cx,
         );
         window.focus(&input.focus_handle(cx), cx);

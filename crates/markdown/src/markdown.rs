@@ -757,6 +757,32 @@ impl Markdown {
         )
     }
 
+    /// Marks ordered byte ranges in plain text as links to the text in those ranges.
+    pub fn new_linked_text(
+        source: SharedString,
+        links: impl IntoIterator<Item = Range<usize>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new_with_options(
+            source.clone(),
+            None,
+            None,
+            MarkdownOptions {
+                parse_links_only: true,
+                defer_parsing: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        this.options.defer_parsing = false;
+        this.parsed_markdown = ParsedMarkdown {
+            events: parser::parse_text_links(&source, links).into(),
+            source,
+            ..Default::default()
+        };
+        this
+    }
+
     fn is_code_block_wrapped(&self, id: usize) -> bool {
         self.wrapped_code_blocks.contains(&id)
     }
