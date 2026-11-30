@@ -122,8 +122,9 @@ impl PickerDelegate for CommentStorePicker {
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
         let options = self.selection.read(cx);
-        let names: Vec<_> = matches!(self.mode, CommentStorePickerMode::Visibility)
-            .then_some(None::<&CommentStoreName>)
+        let all_stores = matches!(self.mode, CommentStorePickerMode::Visibility)
+            .then_some(None::<&CommentStoreName>);
+        let names: Vec<_> = all_stores
             .into_iter()
             .chain(options.store_names().map(Some))
             .collect();
@@ -198,10 +199,11 @@ impl PickerDelegate for CommentStorePicker {
             },
             CommentStorePickerMode::Write => name.as_ref() == Some(options.write_store_name()),
         };
+        let inset_row = true;
         Some(
             ListItem::new(index)
                 .spacing(ListItemSpacing::Sparse)
-                .inset(true)
+                .inset(inset_row)
                 .toggle_state(selected)
                 .child(
                     HighlightedLabel::new(label.string.clone(), label.positions.clone()).truncate(),

@@ -424,11 +424,8 @@ fn show_comments(editor: &mut Editor, cx: &mut Context<Editor>) {
             .collect::<Vec<_>>();
         for (store_name, store, comment) in
             options.visible_comment_stores().flat_map(|(name, store)| {
-                store
-                    .read(cx)
-                    .comments(&path)
-                    .iter()
-                    .map(move |comment| (name, store, comment))
+                let comments = store.read(cx).comments(&path);
+                comments.iter().map(move |comment| (name, store, comment))
             })
         {
             if comment.done && !show_done {

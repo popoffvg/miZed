@@ -62,6 +62,7 @@ impl WorkspaceCommentOptions {
     fn discovery_changed(&self, folder: &Path, events: &[PathEvent]) -> bool {
         events.iter().any(|event| {
             event.kind == Some(PathEventKind::Rescan)
+                || event.path == folder
                 || event.path.parent() == Some(folder)
                     && named_comment_store(&event.path).is_some_and(|name| {
                         event.kind == Some(PathEventKind::Removed)
@@ -230,9 +231,16 @@ async fn list_named_comment_stores(
         .await
         .with_context(|| format!("Read a line comment store path in {}", folder.display()))?
     {
-        if let Some(name) = named_comment_store(&path)
-            && fs.is_file(&path).await
-        {
+        let Some(name) = named_comment_store(&path) else {
+            continue;
+        };
+        let metadata = fs.metadata(&path).await.with_context(|| {
+            format!(
+                "Read metadata for the line comment store {}",
+                path.display()
+            )
+        })?;
+        if metadata.is_some_and(|metadata| !metadata.is_dir && !metadata.is_fifo) {
             names.insert(name);
         }
     }

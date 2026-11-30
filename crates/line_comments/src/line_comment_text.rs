@@ -70,15 +70,16 @@ pub(crate) fn render_comment_text(
         .line_height(cx.line_height)
         .child(
             MarkdownElement::new(text, style).on_url_click(move |reference, window, cx| {
-                if let Some(workspace) = workspace.as_ref() {
-                    open_comment_path_link(
-                        workspace,
-                        &reference,
-                        comment_directory.as_deref(),
-                        window,
-                        cx,
-                    );
-                }
+                let Some(workspace) = workspace.as_ref() else {
+                    return;
+                };
+                open_comment_path_link(
+                    workspace,
+                    &reference,
+                    comment_directory.as_deref(),
+                    window,
+                    cx,
+                );
             }),
         )
         .into_any_element()

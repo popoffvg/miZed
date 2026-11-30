@@ -128,7 +128,7 @@ impl StoreFile {
         self.last_sequence = self.last_sequence.max(latest_sequence);
         for comments in self.files.values_mut() {
             let mut sequences = BTreeSet::new();
-            for comment in comments.iter_mut().rev() {
+            for comment in comments {
                 let distinct = sequences.insert((comment.line, comment.comment_sequence()));
                 if !distinct {
                     let sequence = Self::next_comment_sequence(self.last_sequence)?;
@@ -228,11 +228,20 @@ impl CommentStore {
                 watch_and_reload_comment_store(store, path, fs, cx).await
             }),
         });
+        Self::register_comment_store(&store, key, cx);
+        store
+    }
+
+    fn register_comment_store(
+        store: &Entity<Self>,
+        key: (WorkspaceId, CommentStoreName),
+        cx: &mut App,
+    ) {
         cx.default_global::<CommentStores>()
             .0
             .insert(key.clone(), store.downgrade());
         let store_id = store.entity_id();
-        cx.observe_release(&store, move |_, cx| {
+        cx.observe_release(store, move |_, cx| {
             let stores = &mut cx.default_global::<CommentStores>().0;
             if stores
                 .get(&key)
@@ -242,7 +251,6 @@ impl CommentStore {
             }
         })
         .detach();
-        store
     }
 
     /// The comments stored for a file path.
@@ -666,11 +674,11 @@ mod tests {
     use util::path;
 
     #[gpui::test]
-    async fn duplicate_legacy_comments_get_distinct_sequences(cx: &gpui::TestAppContext) {
+    async fn appending_legacy_comments_keeps_existing_sequences(cx: &gpui::TestAppContext) {
         let fs = fs::FakeFs::new(cx.executor());
         let path = Path::new(path!("/store.json"));
         let file = path!("/main.rs");
-        let stored = json!({
+        let mut stored = json!({
             "version": STORE_VERSION,
             "files": { file: [
                 { "line": 1, "text": "First" },
@@ -678,11 +686,19 @@ mod tests {
             ] }
         });
         fs.insert_file(path, stored.to_string().into_bytes()).await;
+        let original = load_store(fs.as_ref(), path).await.unwrap();
 
+        stored["files"][file]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "line": 1, "text": "Third", "done": true }));
+        fs.atomic_write(path.to_path_buf(), stored.to_string())
+            .await
+            .unwrap();
         let store = load_store(fs.as_ref(), path).await.unwrap();
 
-        assert_eq!(store.files[file][0].sequence, Some(1));
-        assert_eq!(store.files[file][1].sequence, None);
+        assert_eq!(&store.files[file][..2], &original.files[file]);
+        assert_eq!(store.files[file][2].sequence, Some(2));
     }
 
     #[gpui::test]
