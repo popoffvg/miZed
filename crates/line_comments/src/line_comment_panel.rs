@@ -22,6 +22,7 @@ use workspace::{
 
 use crate::{
     WorkspaceCommentOptions, comment_done_icon,
+    comment_store::CommentStatus,
     comment_store_picker::{CommentStorePickerMode, open_comment_store_picker},
     comment_store_selection,
     line_comment_picker::{LineCommentMatch, match_line_comments, open_comment_location},
@@ -83,12 +84,6 @@ struct CommentRow {
     entry: CommentEntry,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum CommentStatus {
-    Open,
-    Done,
-}
-
 impl CommentStatus {
     const ALL: [Self; 2] = [Self::Open, Self::Done];
 
@@ -100,7 +95,7 @@ impl CommentStatus {
     }
 
     fn for_comment(comment: &LineCommentMatch) -> Self {
-        if comment.done { Self::Done } else { Self::Open }
+        Self::from(comment.done)
     }
 }
 
@@ -529,7 +524,7 @@ impl LineCommentsPanel {
         let (icon, label) = comment_done_icon(comment.done);
         let path = comment.path.to_string_lossy().into_owned();
         let line = comment.line;
-        let done = !comment.done;
+        let status = CommentStatus::from(!comment.done);
         let sequence = Some(comment.sequence);
         let store_name = comment.store.clone();
         IconButton::new("comment-done", icon)
@@ -544,7 +539,7 @@ impl LineCommentsPanel {
                     return;
                 };
                 let save = store.update(cx, |store, cx| {
-                    store.set_comment_done(&path, line, sequence, done, cx)
+                    store.set_comment_status(&path, line, sequence, status, cx)
                 });
                 save.detach_and_notify_err(panel.workspace.clone(), window, cx);
             }))

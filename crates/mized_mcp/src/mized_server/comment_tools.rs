@@ -155,7 +155,9 @@ impl McpServerTool for AddComment {
         let store = open_comment_store(input.store, cx).await?;
         let save =
             cx.update(|cx| store.update(cx, |store, cx| store.add_comment(&path, comment, cx)));
-        let comment = save.await?;
+        let comment = save
+            .await
+            .with_context(|| format!("Add the line comment at {path}:{line}"))?;
         mcp_response(comment_result(&path, Some(&comment))?)
     }
 }

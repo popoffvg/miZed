@@ -22,7 +22,8 @@ use workspace::MultiWorkspace;
 
 use crate::{
     Author, CommentStoreName, FoldLineComment, LineComment, ListLineComments, OpenLineComment,
-    SelectLineCommentStore, UnfoldLineComment, comment_store::STORE_VERSION,
+    SelectLineCommentStore, UnfoldLineComment,
+    comment_store::{CommentStatus, STORE_VERSION},
     comment_store_path::line_comment_store_path,
 };
 
@@ -151,7 +152,7 @@ async fn test_done_comment_retries_after_save_failure(cx: &mut TestAppContext) {
     fs.create_dir(&store_path).await.unwrap();
     let save = |cx: &mut VisualTestContext| {
         store.update(cx, |store, cx| {
-            store.set_comment_done(FILE, 1, None, true, cx)
+            store.set_comment_status(FILE, 1, None, CommentStatus::Done, cx)
         })
     };
     assert!(save(&mut cx).await.is_err());
@@ -186,7 +187,7 @@ async fn test_comment_save_preserves_external_changes_before_reload(cx: &mut Tes
     .unwrap();
     store
         .update(&mut cx, |store, cx| {
-            store.set_comment_done(FILE, 1, None, true, cx)
+            store.set_comment_status(FILE, 1, None, CommentStatus::Done, cx)
         })
         .await
         .unwrap();
@@ -627,7 +628,7 @@ async fn test_prompt_writes_changes_and_deletes_a_comment(cx: &mut TestAppContex
     });
     store
         .update(&mut cx, |store, cx| {
-            store.set_comment_done(FILE, 2, None, true, cx)
+            store.set_comment_status(FILE, 2, None, CommentStatus::Done, cx)
         })
         .await
         .unwrap();
@@ -667,7 +668,7 @@ async fn test_prompt_writes_changes_and_deletes_a_comment(cx: &mut TestAppContex
 
     store
         .update(&mut cx, |store, cx| {
-            store.set_comment_done(FILE, 2, None, false, cx)
+            store.set_comment_status(FILE, 2, None, CommentStatus::Open, cx)
         })
         .await
         .unwrap();

@@ -90,6 +90,18 @@ pub enum Author {
     Agent,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CommentStatus {
+    Open,
+    Done,
+}
+
+impl From<bool> for CommentStatus {
+    fn from(done: bool) -> Self {
+        if done { Self::Done } else { Self::Open }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoreFile {
     version: u32,
@@ -100,24 +112,25 @@ struct StoreFile {
 
 impl StoreFile {
     fn next_comment_sequence(last_sequence: Option<u64>) -> anyhow::Result<u64> {
+        let last_sequence = last_sequence.unwrap_or_default();
         last_sequence
-            .unwrap_or_default()
             .checked_add(1)
-            .context("The line comment sequence is full")
+            .with_context(|| format!("Allocate a line comment sequence after {last_sequence}"))
     }
 
     fn normalize_sequences(&mut self) -> anyhow::Result<()> {
-        let latest_sequence = self
+        let sequences = self
             .files
             .values()
             .flatten()
-            .filter_map(|comment| comment.sequence)
-            .max();
+            .filter_map(|comment| comment.sequence);
+        let latest_sequence = sequences.max();
         self.last_sequence = self.last_sequence.max(latest_sequence);
         for comments in self.files.values_mut() {
             let mut sequences = BTreeSet::new();
             for comment in comments.iter_mut().rev() {
-                if !sequences.insert((comment.line, comment.comment_sequence())) {
+                let distinct = sequences.insert((comment.line, comment.comment_sequence()));
+                if !distinct {
                     let sequence = Self::next_comment_sequence(self.last_sequence)?;
                     self.last_sequence = Some(sequence);
                     comment.sequence = Some(sequence);
@@ -258,7 +271,11 @@ impl CommentStore {
     ) -> Task<anyhow::Result<LineComment>> {
         let line = comment.line;
         let save = self.save_comment_change(path, line, None, Some(comment), cx);
-        cx.spawn(async move |_, _| save.await?.context("The new line comment has no result"))
+        let path = path.to_owned();
+        cx.spawn(async move |_, _| {
+            save.await?
+                .with_context(|| format!("Read the saved line comment at {path}:{line}"))
+        })
     }
 
     /// Replace the comment that starts on the same line, or add it, and save the store.
@@ -274,14 +291,15 @@ impl CommentStore {
         cx.spawn(async move |_, _| save.await.map(drop))
     }
 
-    pub(crate) fn set_comment_done(
+    pub(crate) fn set_comment_status(
         &mut self,
         path: &str,
         line: u32,
         sequence: Option<u64>,
-        done: bool,
+        status: CommentStatus,
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<()>> {
+        let done = status == CommentStatus::Done;
         let save = self.patch_comment(path, line, sequence, None, Some(done), cx);
         cx.spawn(async move |_, _| save.await.map(drop))
     }
@@ -446,14 +464,14 @@ async fn write_comment_change(
             let comments = store
                 .files
                 .get_mut(&path)
-                .context("The line comment no longer exists")?;
+                .with_context(|| format!("Find the line comment file for {path}:{line}"))?;
             let index = match sequence {
                 Some(sequence) => comments.iter().position(|comment| {
                     comment.line == line && comment.comment_sequence() == sequence
                 }),
                 None => latest_comment_index(comments, line),
             }
-            .context("The line comment no longer exists")?;
+            .with_context(|| format!("Find the line comment to edit at {path}:{line}"))?;
             if done == Some(false) {
                 anyhow::ensure!(
                     !comments
@@ -462,7 +480,7 @@ async fn write_comment_change(
                         .any(|(other, comment)| other != index
                             && comment.line == line
                             && !comment.done),
-                    "Complete the open comment on this line first"
+                    "Complete the open comment at {path}:{line} before you reopen another"
                 );
             }
             let comment = &mut comments[index];
@@ -490,10 +508,12 @@ async fn write_comment_change(
     if store == previous_store {
         return Ok((store, result));
     }
-    let text = serde_json::to_string_pretty(&store)?;
+    let text = serde_json::to_string_pretty(&store)
+        .with_context(|| format!("Encode the line comment store {}", path.display()))?;
     anyhow::ensure!(
         load_store(fs, path).await? == previous_store,
-        "The line comment store changed during the save"
+        "The line comment store {} changed during the save",
+        path.display()
     );
     fs.atomic_write(path.to_path_buf(), text).await?;
     Ok((store, result))
@@ -507,11 +527,16 @@ fn apply_comment_edit(
         let comments = store
             .files
             .get_mut(&change.path)
-            .context("The edited line comment file no longer exists")?;
+            .with_context(|| format!("Find the edited line comment file {}", change.path))?;
         let index = comments
             .iter()
             .position(|comment| *comment == previous)
-            .context("The line comment on disk changed before it could be saved")?;
+            .with_context(|| {
+                format!(
+                    "The line comment at {}:{} changed before the save",
+                    change.path, change.line
+                )
+            })?;
         if let Some(mut replacement) = change.replacement {
             replacement.sequence = previous.sequence;
             comments[index] = replacement.clone();
@@ -527,12 +552,14 @@ fn apply_comment_edit(
     let Some(mut replacement) = change.replacement else {
         return Ok(None);
     };
-    let comments = store.files.entry(change.path).or_default();
+    let comments = store.files.entry(change.path.clone()).or_default();
     anyhow::ensure!(
         !comments
             .iter()
             .any(|comment| comment.line == change.line && !comment.done),
-        "An open comment already starts on this line"
+        "An open comment already starts at {}:{}",
+        change.path,
+        change.line
     );
     let sequence = StoreFile::next_comment_sequence(store.last_sequence)?;
     store.last_sequence = Some(sequence);
@@ -624,13 +651,10 @@ async fn load_store(fs: &dyn Fs, path: &Path) -> anyhow::Result<StoreFile> {
 }
 
 fn latest_comment_index(comments: &[LineComment], line: u32) -> Option<usize> {
-    comments
-        .iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, comment)| comment.line == line)
-        .max_by_key(|(_, comment)| comment.comment_sequence())
-        .map(|(index, _)| index)
+    let indexed_comments = comments.iter().enumerate().rev();
+    let line_comments = indexed_comments.filter(|(_, comment)| comment.line == line);
+    let latest = line_comments.max_by_key(|(_, comment)| comment.comment_sequence());
+    latest.map(|(index, _)| index)
 }
 
 #[cfg(test)]

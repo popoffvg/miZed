@@ -21,12 +21,13 @@ pub(crate) fn new_comment_text(label: &SharedString, cx: &mut App) -> Entity<Mar
 }
 
 fn comment_path_links(text: &str) -> Vec<Range<usize>> {
-    text.split_inclusive(char::is_whitespace)
-        .scan(0, |offset, word| {
-            let start = *offset;
-            *offset += word.len();
-            Some((start, word.trim_end()))
-        })
+    let words = text.split_inclusive(char::is_whitespace);
+    let word_positions = words.scan(0, |offset, word| {
+        let start = *offset;
+        *offset += word.len();
+        Some((start, word.trim_end()))
+    });
+    word_positions
         .filter_map(|(offset, word)| parse_comment_path_link(offset, word))
         .collect()
 }

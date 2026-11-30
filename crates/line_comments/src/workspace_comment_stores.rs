@@ -120,7 +120,8 @@ impl WorkspaceCommentOptions {
     ) {
         if let Some(name) = name {
             let names = self.visible_stores.get_or_insert_default();
-            if !names.remove(name) {
+            let selected = names.remove(name);
+            if !selected {
                 names.insert(name.clone());
             }
         } else {
@@ -169,13 +170,13 @@ async fn watch_named_comment_stores(
 ) {
     let retry_delay = Duration::from_secs(1);
     'watch: loop {
-        if fs
+        let folder_ready = fs
             .create_dir(&folder)
             .await
             .with_context(|| format!("Create the line comment store folder {}", folder.display()))
             .log_err()
-            .is_none()
-        {
+            .is_some();
+        if !folder_ready {
             cx.background_executor().timer(retry_delay).await;
             continue;
         }
@@ -254,7 +255,14 @@ mod tests {
                 options
             })
         });
-        while cx.executor().tick() {}
+        let executor = cx.executor();
+        let run_pending_tasks = || loop {
+            let ran_task = executor.tick();
+            if !ran_task {
+                break;
+            }
+        };
+        run_pending_tasks();
         fs.remove_file(parent, RemoveOptions::default())
             .await
             .unwrap();
@@ -269,8 +277,8 @@ mod tests {
         )
         .await;
 
-        cx.executor().advance_clock(Duration::from_secs(1));
-        while cx.executor().tick() {}
+        executor.advance_clock(Duration::from_secs(1));
+        run_pending_tasks();
 
         cx.update(|cx| {
             let review: CommentStoreName = "review".parse().unwrap();

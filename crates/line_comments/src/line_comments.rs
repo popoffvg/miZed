@@ -16,6 +16,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use collections::{HashMap, HashSet};
+use comment_store::CommentStatus;
 use editor::{
     Anchor, Editor, RowHighlightOptions, SplittableEditor, ToPoint as _,
     display_map::{BlockContext, BlockPlacement, BlockProperties, BlockStyle, CustomBlockId},
@@ -822,7 +823,8 @@ fn prompt_store_comment(
     let selected = if let Some(sequence) = target.sequence {
         let Some(comment) = find_line_comment(comments, target.first_line, sequence) else {
             return Task::ready(Err(anyhow::anyhow!(
-                "The selected line comment no longer exists"
+                "Find the selected line comment at {path}:{} with sequence {sequence}",
+                target.first_line
             )));
         };
         Some(comment)
@@ -834,7 +836,8 @@ fn prompt_store_comment(
         CommentPrompt::FollowUp => {
             let Some(comment) = selected.filter(|comment| comment.done) else {
                 return Task::ready(Err(anyhow::anyhow!(
-                    "Mark the line comment done before you add a follow-up"
+                    "Mark the line comment at {path}:{} done before you add a follow-up",
+                    target.first_line
                 )));
             };
             target.revision = comment_revision(&comment.text).map(str::to_owned);
@@ -1169,11 +1172,11 @@ fn update_comment_done(
     editor
         .update(cx, |editor, cx| {
             let task = store.update(cx, |store, cx| {
-                store.set_comment_done(
+                store.set_comment_status(
                     &target.abs_path.to_string_lossy(),
                     target.first_line,
                     Some(sequence),
-                    done,
+                    CommentStatus::from(done),
                     cx,
                 )
             });
