@@ -869,15 +869,14 @@ fn prompt_store_comment(
         comment.text = with_revision(text.trim(), revision);
         let line = comment.line;
         let Some(mut original) = original else {
-            return if comment.text.is_empty() {
-                Ok(())
-            } else {
-                store
-                    .update(cx, |store, cx| store.add_comment(&path, comment, cx))
-                    .await
-                    .map(drop)
-                    .with_context(|| format!("Add the selected line comment at {path}:{line}"))
-            };
+            if comment.text.is_empty() {
+                return Ok(());
+            }
+            return store
+                .update(cx, |store, cx| store.add_comment(&path, comment, cx))
+                .await
+                .map(drop)
+                .with_context(|| format!("Add the selected line comment at {path}:{line}"));
         };
         store
             .update(cx, |store, cx| {
