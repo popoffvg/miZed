@@ -24,20 +24,18 @@ pub struct CommentStore {
     files: BTreeMap<String, Vec<LineComment>>,
     last_sequence: Option<u64>,
     loaded: bool,
-    revision: u64,
-    completed_revision: u64,
     saves: async_channel::Sender<CommentSave>,
     _watch: Task<()>,
 }
 
 struct CommentSave {
     store: Entity<CommentStore>,
-    revision: u64,
     change: CommentChange,
     reply: oneshot::Sender<anyhow::Result<CommentSaveResult>>,
 }
 
 enum CommentChange {
+    Reload,
     Edit(CommentEdit),
     Patch {
         path: String,
@@ -118,7 +116,7 @@ impl StoreFile {
             .with_context(|| format!("Allocate a line comment sequence after {last_sequence}"))
     }
 
-    fn normalize_sequences(&mut self) -> anyhow::Result<()> {
+    fn assign_comment_sequences(&mut self) -> anyhow::Result<()> {
         let sequences = self
             .files
             .values()
@@ -126,15 +124,21 @@ impl StoreFile {
             .filter_map(|comment| comment.sequence);
         let latest_sequence = sequences.max();
         self.last_sequence = self.last_sequence.max(latest_sequence);
-        for comments in self.files.values_mut() {
+        for (path, comments) in &mut self.files {
             let mut sequences = BTreeSet::new();
-            for comment in comments {
-                let distinct = sequences.insert((comment.line, comment.comment_sequence()));
-                if !distinct {
-                    let sequence = Self::next_comment_sequence(self.last_sequence)?;
-                    self.last_sequence = Some(sequence);
-                    comment.sequence = Some(sequence);
+            for comment in comments.iter_mut().rev() {
+                if let Some(sequence) = comment.sequence {
+                    let distinct = sequences.insert((comment.line, sequence));
+                    anyhow::ensure!(
+                        distinct,
+                        "Duplicate line comment sequence {sequence} at {path}:{}",
+                        comment.line
+                    );
+                    continue;
                 }
+                let sequence = Self::next_comment_sequence(self.last_sequence)?;
+                self.last_sequence = Some(sequence);
+                comment.sequence = Some(sequence);
             }
         }
         Ok(())
@@ -181,7 +185,6 @@ impl CommentStore {
             let mut recreate_folder = false;
             while let Ok(CommentSave {
                 store,
-                revision,
                 change,
                 reply,
             }) = pending_saves.recv().await
@@ -191,7 +194,7 @@ impl CommentStore {
                 let last_sequence = store.read_with(cx, |store, _| store.last_sequence);
                 let (result, store_file) = cx
                     .background_spawn(async move {
-                        match write_comment_change(
+                        save_and_reload_comments(
                             fs.as_ref(),
                             &path,
                             change,
@@ -199,19 +202,15 @@ impl CommentStore {
                             last_sequence,
                         )
                         .await
-                        {
-                            Ok((store, result)) => (Ok(result), Some(store)),
-                            Err(error) => (Err(error), load_store(fs.as_ref(), &path).await.ok()),
-                        }
                     })
                     .await;
                 recreate_folder = result.is_err();
                 store.update(cx, |store, cx| {
-                    store.completed_revision = revision;
+                    store.loaded = store_file.is_some();
                     if let Some(store_file) = store_file {
                         store.apply_store_file(store_file);
-                        cx.notify();
                     }
+                    cx.notify();
                 });
                 reply.send(result).ok();
             }
@@ -221,8 +220,6 @@ impl CommentStore {
             files: BTreeMap::new(),
             last_sequence: None,
             loaded: false,
-            revision: 0,
-            completed_revision: 0,
             saves,
             _watch: cx.spawn(async move |store, cx| {
                 watch_and_reload_comment_store(store, path, fs, cx).await
@@ -243,12 +240,13 @@ impl CommentStore {
         let store_id = store.entity_id();
         cx.observe_release(store, move |_, cx| {
             let stores = &mut cx.default_global::<CommentStores>().0;
-            if stores
+            let same_store = stores
                 .get(&key)
-                .is_some_and(|store| store.entity_id() == store_id)
-            {
-                stores.remove(&key);
+                .is_some_and(|store| store.entity_id() == store_id);
+            if !same_store {
+                return;
             }
+            stores.remove(&key);
         })
         .detach();
     }
@@ -415,13 +413,11 @@ impl CommentStore {
         output: impl FnOnce(CommentSaveResult) -> anyhow::Result<T> + 'static,
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<T>> {
-        let revision = self.revision + 1;
         let (reply, result) = oneshot::channel();
         if self
             .saves
             .try_send(CommentSave {
                 store: cx.entity(),
-                revision,
                 change,
                 reply,
             })
@@ -431,7 +427,6 @@ impl CommentStore {
                 "The line comment save queue is closed"
             )));
         }
-        self.revision = revision;
         cx.spawn(async move |_, _| {
             let result = result
                 .await
@@ -446,6 +441,28 @@ impl CommentStore {
     }
 }
 
+async fn save_and_reload_comments(
+    fs: &dyn Fs,
+    path: &Path,
+    change: CommentChange,
+    recreate_folder: bool,
+    last_sequence: Option<u64>,
+) -> (anyhow::Result<CommentSaveResult>, Option<StoreFile>) {
+    let reload = matches!(change, CommentChange::Reload);
+    let outcome = write_comment_change(fs, path, change, recreate_folder, last_sequence).await;
+    match outcome {
+        Ok((store, result)) => (Ok(result), Some(store)),
+        Err(error) if reload => (Err(error), None),
+        Err(error) => {
+            let store = write_comment_change(fs, path, CommentChange::Reload, false, last_sequence)
+                .await
+                .log_err()
+                .map(|(store, _)| store);
+            (Err(error), store)
+        }
+    }
+}
+
 async fn write_comment_change(
     fs: &dyn Fs,
     path: &Path,
@@ -454,13 +471,19 @@ async fn write_comment_change(
     last_sequence: Option<u64>,
 ) -> anyhow::Result<(StoreFile, CommentSaveResult)> {
     if recreate_folder && let Some(folder) = path.parent() {
-        fs.create_dir(folder).await?;
+        fs.create_dir(folder).await.with_context(|| {
+            format!("Create the line comment store folder {}", folder.display())
+        })?;
     }
     let previous_store = load_store(fs, path).await?;
     let mut store = previous_store.clone();
     store.last_sequence = store.last_sequence.max(last_sequence);
+    store
+        .assign_comment_sequences()
+        .with_context(|| format!("Assign line comment sequences in {}", path.display()))?;
     let mut result = CommentSaveResult::default();
     match change {
+        CommentChange::Reload => {}
         CommentChange::Edit(edit) => {
             result.edited = apply_comment_edit(&mut store, edit)?;
         }
@@ -515,7 +538,7 @@ async fn write_comment_change(
             };
         }
     }
-    if store == previous_store {
+    if store.files == previous_store.files {
         return Ok((store, result));
     }
     let text = serde_json::to_string_pretty(&store)
@@ -525,7 +548,9 @@ async fn write_comment_change(
         "The line comment store {} changed during the save",
         path.display()
     );
-    fs.atomic_write(path.to_path_buf(), text).await?;
+    fs.atomic_write(path.to_path_buf(), text)
+        .await
+        .with_context(|| format!("Save the line comment store {}", path.display()))?;
     Ok((store, result))
 }
 
@@ -592,32 +617,12 @@ async fn watch_and_reload_comment_store(
         fs.create_dir(folder).await.log_err();
         let (mut events, _watcher) = fs.watch(folder, STORE_WATCH_LATENCY).await;
         loop {
-            let Ok(revision) = store.read_with(cx, |store, _| {
-                (store.revision == store.completed_revision).then_some(store.revision)
+            let Ok(reload) = store.update(cx, |store, cx| {
+                store.save(CommentChange::Reload, |_| Ok(()), cx)
             }) else {
                 return;
             };
-            let Some(revision) = revision else {
-                cx.background_executor().timer(STORE_WATCH_LATENCY).await;
-                continue;
-            };
-            let store_file = load_store(fs.as_ref(), &path).await.log_err();
-            let Ok(applied) = store.update(cx, |store, cx| {
-                if revision != store.revision {
-                    return false;
-                }
-                store.loaded = store_file.is_some();
-                if let Some(store_file) = store_file {
-                    store.apply_store_file(store_file);
-                }
-                cx.notify();
-                true
-            }) else {
-                return;
-            };
-            if !applied {
-                continue;
-            }
+            reload.await.log_err();
             loop {
                 let Some(events) = events.next().await else {
                     return;
@@ -636,8 +641,19 @@ async fn watch_and_reload_comment_store(
 async fn load_store(fs: &dyn Fs, path: &Path) -> anyhow::Result<StoreFile> {
     let text = match fs.load(path).await {
         Ok(text) => text,
-        Err(_) if fs.metadata(path).await?.is_none() => String::new(),
-        Err(error) => return Err(error),
+        Err(error) => {
+            let metadata = fs.metadata(path).await.with_context(|| {
+                format!(
+                    "Read the line comment store metadata for {}",
+                    path.display()
+                )
+            })?;
+            if metadata.is_some() {
+                return Err(error)
+                    .with_context(|| format!("Load the line comment store {}", path.display()));
+            }
+            String::new()
+        }
     };
     if text.trim().is_empty() {
         return Ok(StoreFile {
@@ -646,7 +662,7 @@ async fn load_store(fs: &dyn Fs, path: &Path) -> anyhow::Result<StoreFile> {
             files: BTreeMap::new(),
         });
     }
-    let mut store: StoreFile = serde_json::from_str(&text)
+    let store: StoreFile = serde_json::from_str(&text)
         .with_context(|| format!("Could not read the line comments in {}", path.display()))?;
     anyhow::ensure!(
         store.version == STORE_VERSION,
@@ -654,9 +670,6 @@ async fn load_store(fs: &dyn Fs, path: &Path) -> anyhow::Result<StoreFile> {
         path.display(),
         store.version
     );
-    store
-        .normalize_sequences()
-        .with_context(|| format!("Read comment sequences in {}", path.display()))?;
     Ok(store)
 }
 
@@ -674,11 +687,62 @@ mod tests {
     use util::path;
 
     #[gpui::test]
+    async fn a_stale_comment_button_cannot_reopen_the_surviving_comment(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fs = fs::FakeFs::new(cx.executor());
+        let workspace_id = WorkspaceId::from_i64(1);
+        let name = CommentStoreName::default();
+        let path = line_comment_store_path(workspace_id.into(), &name);
+        let file = path!("/main.rs");
+        let legacy = json!({
+            "version": STORE_VERSION,
+            "files": { file: [
+                { "line": 1, "text": "Removed", "done": true },
+                { "line": 1, "text": "Survives", "done": true }
+            ] }
+        });
+        fs.create_dir(path.parent().unwrap()).await.unwrap();
+        fs.insert_file(&path, legacy.to_string().into_bytes()).await;
+        let store = cx.update(|cx| {
+            CommentStore::open_workspace_comment_store(workspace_id, name, fs.clone(), cx)
+        });
+        cx.run_until_parked();
+        let stale_sequence =
+            store.read_with(cx, |store, _| store.comments(file)[0].comment_sequence());
+        let mut on_disk: serde_json::Value =
+            serde_json::from_str(&fs.load(&path).await.unwrap()).unwrap();
+        on_disk["files"][file].as_array_mut().unwrap().remove(0);
+        fs.pause_events();
+        fs.atomic_write(path.clone(), on_disk.to_string())
+            .await
+            .unwrap();
+
+        let reopen = store.update(cx, |store, cx| {
+            store.set_comment_status(file, 1, Some(stale_sequence), CommentStatus::Open, cx)
+        });
+
+        assert!(reopen.await.is_err());
+        let saved = load_store(fs.as_ref(), &path).await.unwrap();
+        assert_eq!(saved.files[file][0].text, "Survives");
+        assert!(saved.files[file][0].done);
+
+        let surviving_sequence = saved.files[file][0].sequence.unwrap();
+        store
+            .update(cx, |store, cx| {
+                store.set_comment_status(file, 1, Some(surviving_sequence), CommentStatus::Open, cx)
+            })
+            .await
+            .unwrap();
+        fs.unpause_events_and_flush();
+    }
+
+    #[gpui::test]
     async fn appending_legacy_comments_keeps_existing_sequences(cx: &gpui::TestAppContext) {
         let fs = fs::FakeFs::new(cx.executor());
         let path = Path::new(path!("/store.json"));
         let file = path!("/main.rs");
-        let mut stored = json!({
+        let stored = json!({
             "version": STORE_VERSION,
             "files": { file: [
                 { "line": 1, "text": "First" },
@@ -686,8 +750,12 @@ mod tests {
             ] }
         });
         fs.insert_file(path, stored.to_string().into_bytes()).await;
-        let original = load_store(fs.as_ref(), path).await.unwrap();
+        let (original, _) =
+            write_comment_change(fs.as_ref(), path, CommentChange::Reload, false, None)
+                .await
+                .unwrap();
 
+        let mut stored = serde_json::to_value(&original).unwrap();
         stored["files"][file]
             .as_array_mut()
             .unwrap()
@@ -695,10 +763,19 @@ mod tests {
         fs.atomic_write(path.to_path_buf(), stored.to_string())
             .await
             .unwrap();
-        let store = load_store(fs.as_ref(), path).await.unwrap();
+        let (store, _) = write_comment_change(
+            fs.as_ref(),
+            path,
+            CommentChange::Reload,
+            false,
+            original.last_sequence,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(&store.files[file][..2], &original.files[file]);
-        assert_eq!(store.files[file][2].sequence, Some(2));
+        assert_eq!(store.files[file][2].sequence, Some(3));
+        assert!(load_store(fs.as_ref(), path).await.unwrap() == store);
     }
 
     #[gpui::test]

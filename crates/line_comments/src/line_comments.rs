@@ -987,14 +987,14 @@ fn line_comment_menu_entries(
                 .ok();
         })
     };
-    let menu = if comment.is_some_and(|comment| {
+    let comments = store.read(cx).comments(&path);
+    let can_add_follow_up = comment.is_some_and(|comment| {
         comment.done
-            && !store
-                .read(cx)
-                .comments(&path)
+            && !comments
                 .iter()
                 .any(|other| other.line == comment.line && !other.done)
-    }) {
+    });
+    let menu = if can_add_follow_up {
         prompt_entry(menu, "Add Follow-up", CommentPrompt::FollowUp)
     } else {
         menu
