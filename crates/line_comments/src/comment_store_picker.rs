@@ -69,6 +69,7 @@ pub(crate) fn open_comment_store_picker(
             },
         )
         .detach();
+        let supports_reopen = false;
         Picker::uniform_list(
             CommentStorePicker {
                 mode,
@@ -80,7 +81,7 @@ pub(crate) fn open_comment_store_picker(
             cx,
         )
         .initial_width(rems(20.))
-        .reopenable(false, cx)
+        .reopenable(supports_reopen, cx)
     });
 }
 

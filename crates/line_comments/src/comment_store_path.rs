@@ -48,9 +48,8 @@ pub(crate) fn named_comment_store_folder(workspace_id: i64) -> PathBuf {
 }
 
 pub(crate) fn named_comment_store(path: &Path) -> Option<CommentStoreName> {
-    let name = path
-        .file_name()?
-        .to_str()?
+    let filename = path.file_name()?.to_str()?;
+    let name = filename
         .strip_prefix(NAMED_STORE_PREFIX)?
         .strip_suffix(STORE_SUFFIX)?;
     let store: CommentStoreName = name.parse().ok()?;

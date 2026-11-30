@@ -124,23 +124,23 @@ fn open_comment_path_link(
                 .with_context(|| format!("Find the workspace for comment link {}", path.display()))?
                 .await
                 .with_context(|| format!("Open the line comment link {}", path.display()))?;
-            if let Some(editor) = item.downcast::<Editor>() {
-                editor
-                    .update_in(cx, |editor, window, cx| {
-                        if let Some(buffer) = editor.buffer().read(cx).as_singleton() {
-                            let row = location.row.unwrap_or(1).saturating_sub(1);
-                            let column = location.column.unwrap_or(1).saturating_sub(1);
-                            let point = buffer
-                                .read(cx)
-                                .snapshot()
-                                .point_from_external_input(row, column);
-                            editor.go_to_singleton_buffer_point(point, window, cx);
-                        }
-                    })
-                    .with_context(|| {
-                        format!("Navigate to the line comment link {}", path.display())
-                    })?;
-            }
+            let Some(editor) = item.downcast::<Editor>() else {
+                return Ok(());
+            };
+            editor
+                .update_in(cx, |editor, window, cx| {
+                    let Some(buffer) = editor.buffer().read(cx).as_singleton() else {
+                        return;
+                    };
+                    let row = location.row.unwrap_or(1).saturating_sub(1);
+                    let column = location.column.unwrap_or(1).saturating_sub(1);
+                    let point = buffer
+                        .read(cx)
+                        .snapshot()
+                        .point_from_external_input(row, column);
+                    editor.go_to_singleton_buffer_point(point, window, cx);
+                })
+                .with_context(|| format!("Navigate to the line comment link {}", path.display()))?;
             anyhow::Ok(())
         }
     });

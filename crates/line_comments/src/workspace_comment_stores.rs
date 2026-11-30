@@ -184,16 +184,14 @@ async fn watch_named_comment_stores(
         loop {
             let Some(names) = list_named_comment_stores(fs.as_ref(), &folder)
                 .await
-                .with_context(|| format!("List the line comment stores in {}", folder.display()))
                 .log_err()
             else {
                 cx.background_executor().timer(retry_delay).await;
                 continue 'watch;
             };
-            if options
-                .update(cx, |options, cx| options.set_discovered_stores(names, cx))
-                .is_err()
-            {
+            let updated =
+                options.update(cx, |options, cx| options.set_discovered_stores(names, cx));
+            if updated.is_err() {
                 return;
             }
             loop {
@@ -222,9 +220,16 @@ async fn list_named_comment_stores(
     fs: &dyn Fs,
     folder: &Path,
 ) -> anyhow::Result<BTreeSet<CommentStoreName>> {
-    let mut entries = fs.read_dir(folder).await?;
+    let mut entries = fs
+        .read_dir(folder)
+        .await
+        .with_context(|| format!("List the line comment stores in {}", folder.display()))?;
     let mut names = BTreeSet::new();
-    while let Some(path) = entries.try_next().await? {
+    while let Some(path) = entries
+        .try_next()
+        .await
+        .with_context(|| format!("Read a line comment store path in {}", folder.display()))?
+    {
         if let Some(name) = named_comment_store(&path)
             && fs.is_file(&path).await
         {

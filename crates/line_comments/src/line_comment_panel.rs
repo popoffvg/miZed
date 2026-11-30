@@ -402,6 +402,7 @@ impl LineCommentsPanel {
             CommentStorePickerMode::Write => options.write_store_name().to_string(),
         };
         let label = format!("{}: {value}", mode.label());
+        let truncate_label = true;
         div()
             .min_w_0()
             .flex_1()
@@ -409,7 +410,7 @@ impl LineCommentsPanel {
             .child(
                 ui::Button::new(mode.label(), label.clone())
                     .width(gpui::relative(1.))
-                    .truncate(true)
+                    .truncate(truncate_label)
                     .label_size(LabelSize::Small)
                     .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::Small))
                     .tooltip(Tooltip::text(label))

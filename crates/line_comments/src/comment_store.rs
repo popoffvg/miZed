@@ -224,7 +224,9 @@ impl CommentStore {
             revision: 0,
             completed_revision: 0,
             saves,
-            _watch: cx.spawn(async move |store, cx| watch_store(store, path, fs, cx).await),
+            _watch: cx.spawn(async move |store, cx| {
+                watch_and_reload_comment_store(store, path, fs, cx).await
+            }),
         });
         cx.default_global::<CommentStores>()
             .0
@@ -569,7 +571,7 @@ fn apply_comment_edit(
     Ok(Some(replacement))
 }
 
-async fn watch_store(
+async fn watch_and_reload_comment_store(
     store: WeakEntity<CommentStore>,
     path: PathBuf,
     fs: Arc<dyn Fs>,
