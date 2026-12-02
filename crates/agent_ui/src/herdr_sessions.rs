@@ -212,7 +212,9 @@ pub(crate) async fn attach_program(
 ) -> anyhow::Result<task::Shell> {
     let address = match source {
         HerdrTerminalSource::Restore => {
-            anyhow::bail!("The Herdr Desktop terminal is no longer available")
+            anyhow::bail!(
+                "Could not restore Herdr Desktop terminal {id}: the terminal is no longer available"
+            )
         }
         HerdrTerminalSource::Existing(existing) => {
             let address = terminal_address(existing)?;
@@ -248,17 +250,26 @@ async fn create_herdr_terminal(
     environment: &HashMap<String, String>,
 ) -> anyhow::Result<String> {
     let folder = directory.unwrap_or_else(|| paths::home_dir());
-    let folder = folder.to_str().context("Invalid Herdr Desktop folder")?;
+    let folder = folder.to_str().with_context(|| {
+        format!(
+            "Could not create a Herdr Desktop terminal in folder {}",
+            folder.display()
+        )
+    })?;
     let (action, arguments) = herdr_terminal_arguments(folder, environment).await?;
     let reply = desktop_command("herdr-app", &["do", action, &arguments.to_string()]).await?;
-    let reply: serde_json::Value = serde_json::from_slice(&reply)
+    let address = parse_herdr_terminal_address(&reply, action)?;
+    label_herdr_terminal(&address, id, workspace_id, environment).await?;
+    Ok(address)
+}
+
+fn parse_herdr_terminal_address(reply: &[u8], action: &str) -> anyhow::Result<String> {
+    let reply: serde_json::Value = serde_json::from_slice(reply)
         .with_context(|| format!("Could not parse Herdr Desktop {action} response"))?;
     let address = reply["terminal"]
         .as_str()
-        .context("Herdr Desktop did not return a terminal address")?;
-    let address = terminal_address(address)?;
-    label_herdr_terminal(address, id, workspace_id, environment).await?;
-    Ok(address.to_owned())
+        .with_context(|| format!("Herdr Desktop {action} did not return a terminal address"))?;
+    Ok(terminal_address(address)?.to_owned())
 }
 
 async fn herdr_terminal_arguments(
@@ -339,11 +350,10 @@ fn verify_terminal_mcp_address(
             Some(address) == mcp_address,
             "Herdr terminal {terminal} uses a different miZed MCP address. Open a new terminal."
         );
-    } else if let Some(address) = mcp_address {
-        let default_address = paths::home_dir().join(".mized-mcp-address");
+    } else {
         anyhow::ensure!(
-            Path::new(address) == default_address,
-            "Herdr terminal {terminal} has no miZed MCP address. Open a new terminal."
+            mcp_address.is_none(),
+            "Herdr terminal {terminal} has no verified miZed MCP address. Open a new terminal."
         );
     }
     Ok(())

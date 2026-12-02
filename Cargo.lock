@@ -11131,6 +11131,7 @@ dependencies = [
  "serde",
  "serde_json",
  "settings",
+ "socket2 0.6.5",
  "tempfile",
  "terminal",
  "theme",

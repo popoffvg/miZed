@@ -35,10 +35,54 @@ fn address_file_has_one_publisher() -> anyhow::Result<()> {
 
     assert!(second.is_none());
     assert_eq!(
-        std::fs::read_to_string(&address_file).context("Could not read the test address file")?,
+        std::fs::read_to_string(&address_file).with_context(|| format!(
+            "Could not read the test address file {}",
+            address_file.display()
+        ))?,
         "/test/socket"
     );
     drop(first);
+    Ok(())
+}
+
+#[test]
+fn address_file_preserves_a_live_legacy_socket() -> anyhow::Result<()> {
+    let directory =
+        tempfile::tempdir().context("Could not create the legacy socket test folder")?;
+    let socket_path = directory.path().join("legacy.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket_path).with_context(|| {
+        format!(
+            "Could not bind the legacy test socket {}",
+            socket_path.display()
+        )
+    })?;
+    let address_file = directory.path().join("address");
+    super::publish_mcp_address(&address_file, &socket_path)?;
+
+    let reservation = super::reserve_address_file(&address_file)?;
+
+    assert!(reservation.is_none());
+    drop(listener);
+    Ok(())
+}
+
+#[test]
+fn address_file_can_reuse_a_stale_socket_path() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("Could not create the stale socket test folder")?;
+    let socket_path = directory.path().join("stale.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket_path).with_context(|| {
+        format!(
+            "Could not bind the stale test socket {}",
+            socket_path.display()
+        )
+    })?;
+    drop(listener);
+    let address_file = directory.path().join("address");
+    super::publish_mcp_address(&address_file, &socket_path)?;
+
+    let reservation = super::reserve_address_file(&address_file)?;
+
+    assert!(reservation.is_some());
     Ok(())
 }
 

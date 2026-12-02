@@ -5,9 +5,10 @@ mod mized_server_tests;
 mod workspace_switch;
 
 use std::{
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
-    io::Write as _,
-    os::unix::{fs::OpenOptionsExt as _, net::UnixStream},
+    io::{ErrorKind, Write as _},
+    os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -181,17 +182,54 @@ fn reserve_address_file(path: &Path) -> Result<Option<McpAddressReservation>> {
     let Some(lock) = try_lock_mcp_address(path)? else {
         return Ok(None);
     };
-    if let Ok(address) = fs::read_to_string(path) {
-        let connection = UnixStream::connect(address);
-        if connection.is_ok() {
-            return Ok(None);
-        }
+    if address_has_live_socket(path)? {
+        return Ok(None);
     }
     publish_mcp_address(path, Path::new(""))?;
     Ok(Some(McpAddressReservation {
         path: path.to_owned(),
         _owner: McpAddressOwner::Persistent { _lock: lock },
     }))
+}
+
+fn address_has_live_socket(path: &Path) -> Result<bool> {
+    let address = match fs::read(path) {
+        Ok(address) => address,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("Could not read the miZed MCP address {}", path.display())
+            });
+        }
+    };
+    if address.is_empty() {
+        return Ok(false);
+    }
+    let socket_path = Path::new(OsStr::from_bytes(&address));
+    let address = socket2::SockAddr::unix(socket_path)
+        .with_context(|| format!("Invalid miZed MCP socket path {}", socket_path.display()))?;
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+        .context("Could not create a miZed MCP address probe socket")?;
+    socket
+        .set_nonblocking(true)
+        .context("Could not set the miZed MCP address probe to nonblocking")?;
+    match socket.connect(&address) {
+        Ok(()) => Ok(true),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "Could not check the miZed MCP socket {}",
+                socket_path.display()
+            )
+        }),
+    }
 }
 
 fn try_lock_mcp_address(path: &Path) -> Result<Option<File>> {
@@ -222,12 +260,13 @@ fn try_lock_mcp_address(path: &Path) -> Result<Option<File>> {
 }
 
 fn mcp_address_file() -> Result<PathBuf> {
-    let address_file = match std::env::var_os("MIZED_MCP_ADDRESS_FILE") {
-        Some(address_file) => PathBuf::from(address_file),
-        None => std::env::home_dir()
-            .context("Could not find the home folder for the miZed MCP address")?
-            .join(".mized-mcp-address"),
-    };
+    let address_file =
+        match std::env::var_os("MIZED_MCP_ADDRESS_FILE").filter(|path| !path.is_empty()) {
+            Some(address_file) => PathBuf::from(address_file),
+            None => std::env::home_dir()
+                .context("Could not find the home folder for the miZed MCP address")?
+                .join(".mized-mcp-address"),
+        };
     ensure!(
         address_file.is_absolute(),
         "Use an absolute miZed MCP address path: {}",

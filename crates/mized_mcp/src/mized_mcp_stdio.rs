@@ -38,13 +38,7 @@ mod unix {
 
     pub(super) fn run_mcp_cli() -> Result<()> {
         let mut arguments = std::env::args_os().skip(1).peekable();
-        let explicit_address = if arguments.peek().is_some_and(|argument| {
-            argument != "list" && argument != "call" && argument != "--help"
-        }) {
-            arguments.next().map(PathBuf::from)
-        } else {
-            None
-        };
+        let explicit_address = parse_explicit_address(&mut arguments);
         let command = arguments.next();
         if command.as_ref().is_some_and(|command| command == "--help") {
             writeln!(io::stdout().lock(), "{USAGE}")?;
@@ -59,6 +53,16 @@ mod unix {
             }
             None => bridge_mcp_stdio(move || connect_mcp_socket(&address_file)),
         }
+    }
+
+    fn parse_explicit_address(
+        arguments: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
+    ) -> Option<PathBuf> {
+        let argument = arguments.peek()?;
+        if argument == "list" || argument == "call" || argument == "--help" {
+            return None;
+        }
+        arguments.next().map(PathBuf::from)
     }
 
     fn select_mcp_address_file(explicit_address: Option<PathBuf>) -> Result<PathBuf> {
