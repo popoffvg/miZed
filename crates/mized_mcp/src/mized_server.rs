@@ -215,7 +215,8 @@ fn address_has_live_socket(path: &Path) -> Result<bool> {
                 socket_path.display()
             )
         })?;
-    socket.set_nonblocking(true).with_context(|| {
+    let nonblocking = true;
+    socket.set_nonblocking(nonblocking).with_context(|| {
         format!(
             "Could not set the miZed MCP address probe to nonblocking for {}",
             socket_path.display()
@@ -243,10 +244,13 @@ fn address_has_live_socket(path: &Path) -> Result<bool> {
 fn try_lock_mcp_address(path: &Path) -> Result<Option<File>> {
     let mut lock_path = path.as_os_str().to_os_string();
     lock_path.push(".lock");
+    let write_access = true;
+    let create_missing = true;
+    let truncate_existing = false;
     let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
+        .write(write_access)
+        .create(create_missing)
+        .truncate(truncate_existing)
         .mode(0o600)
         .open(&lock_path)
         .with_context(|| {
