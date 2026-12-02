@@ -2116,11 +2116,17 @@ impl AgentPanel {
         cx.spawn_in(window, async move |this, cx| {
             let spawn = async {
                 if let Some(name) = herdr_session {
+                    let source = match name.as_deref() {
+                        Some(name) => crate::herdr_sessions::HerdrTerminalSource::Existing(name),
+                        None if created_at.is_some() => {
+                            crate::herdr_sessions::HerdrTerminalSource::Restore
+                        }
+                        None => crate::herdr_sessions::HerdrTerminalSource::New,
+                    };
                     let program = crate::herdr_sessions::attach_program(
                         terminal_id,
                         workspace_id,
-                        name.as_deref(),
-                        created_at.is_some(),
+                        source,
                         terminal_working_directory.as_deref(),
                         &terminal_environment,
                     )

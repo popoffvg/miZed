@@ -197,73 +197,35 @@ pub(crate) async fn close_thread(address: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) enum HerdrTerminalSource<'a> {
+    Existing(&'a str),
+    New,
+    Restore,
+}
+
 pub(crate) async fn attach_program(
     id: TerminalId,
     workspace_id: Option<WorkspaceId>,
-    existing: Option<&str>,
-    restore: bool,
+    source: HerdrTerminalSource<'_>,
     directory: Option<&Path>,
     environment: &HashMap<String, String>,
 ) -> anyhow::Result<task::Shell> {
-    let mcp_address = environment.get("MIZED_MCP_ADRESS");
-    let address = if let Some(existing) = existing {
-        verify_mcp_address(existing, mcp_address)?;
-        terminal_address(existing)?.to_owned()
-    } else {
-        anyhow::ensure!(
-            !restore,
-            "The Herdr Desktop terminal is no longer available"
-        );
-        let folder = directory.unwrap_or_else(|| paths::home_dir());
-        let folder = folder.to_str().context("Invalid Herdr Desktop folder")?;
-        let layout: serde_json::Value =
-            serde_json::from_slice(&desktop_command("herdr-app", &["ls"]).await?)?;
-        let spaces = layout
-            .get("spaces")
-            .unwrap_or(&layout)
-            .as_array()
-            .context("Could not read Herdr Desktop spaces")?;
-        let space = spaces
-            .iter()
-            .find(|space| {
-                space["folder"].as_str() == Some(folder)
-                    && space["machine"].as_str().unwrap_or_default().is_empty()
-            })
-            .and_then(|space| space["id"].as_str());
-        let mut arguments = serde_json::json!({"folder": folder, "focus": false});
-        if !environment.is_empty() {
-            let mut argv = vec!["/usr/bin/env".to_owned()];
-            argv.extend(
-                environment
-                    .iter()
-                    .map(|(name, value)| format!("{name}={value}")),
-            );
-            argv.push(util::shell::get_system_shell());
-            argv.push("-l".to_owned());
-            arguments["argv"] = serde_json::json!(argv);
+    let address = match source {
+        HerdrTerminalSource::Restore => {
+            anyhow::bail!("The Herdr Desktop terminal is no longer available")
         }
-        let action = if let Some(space) = space {
-            arguments["space"] = space.into();
-            "tab.new"
-        } else {
-            "space.new"
-        };
-        let reply: serde_json::Value = serde_json::from_slice(
-            &desktop_command("herdr-app", &["do", action, &arguments.to_string()]).await?,
-        )?;
-        let address = terminal_address(
-            reply["terminal"]
-                .as_str()
-                .context("Herdr Desktop did not return a terminal address")?,
-        )?;
-        let thread_label = format!("zed.thread={id}");
-        let workspace_label = workspace_id.map(|id| format!("zed.workspace_id={}", i64::from(id)));
-        let address_label = mcp_address.map(|address| format!("zed.mcp_address={address}"));
-        let mut labels = vec!["label", address, &thread_label];
-        labels.extend(workspace_label.as_deref());
-        labels.extend(address_label.as_deref());
-        desktop_command("hc", &labels).await?;
-        address.to_owned()
+        HerdrTerminalSource::Existing(existing) => {
+            let address = terminal_address(existing)?;
+            verify_mcp_address(
+                address,
+                environment.get("MIZED_MCP_ADRESS").map(String::as_str),
+            )
+            .await?;
+            address.to_owned()
+        }
+        HerdrTerminalSource::New => {
+            create_herdr_terminal(id, workspace_id, directory, environment).await?
+        }
     };
     Ok(task::Shell::WithArguments {
         program: "/usr/bin/env".into(),
@@ -279,25 +241,109 @@ pub(crate) async fn attach_program(
     })
 }
 
-fn verify_mcp_address(terminal: &str, mcp_address: Option<&String>) -> anyhow::Result<()> {
-    let path = core_directory().join("terminals.json");
-    let contents = std::fs::read(&path).with_context(|| {
-        format!(
-            "Could not read Herdr Desktop terminal metadata at {}",
-            path.display()
-        )
-    })?;
-    let snapshot: CoreSnapshot = serde_json::from_slice(&contents)
-        .context("Could not parse Herdr Desktop terminal metadata")?;
-    if let Some(entry) = snapshot
-        .terminals
-        .values()
-        .find(|entry| entry.address == terminal)
-        && let Some(address) = entry.labels.get("zed.mcp_address")
-    {
+async fn create_herdr_terminal(
+    id: TerminalId,
+    workspace_id: Option<WorkspaceId>,
+    directory: Option<&Path>,
+    environment: &HashMap<String, String>,
+) -> anyhow::Result<String> {
+    let folder = directory.unwrap_or_else(|| paths::home_dir());
+    let folder = folder.to_str().context("Invalid Herdr Desktop folder")?;
+    let (action, arguments) = herdr_terminal_arguments(folder, environment).await?;
+    let reply = desktop_command("herdr-app", &["do", action, &arguments.to_string()]).await?;
+    let reply: serde_json::Value = serde_json::from_slice(&reply)
+        .with_context(|| format!("Could not parse Herdr Desktop {action} response"))?;
+    let address = reply["terminal"]
+        .as_str()
+        .context("Herdr Desktop did not return a terminal address")?;
+    let address = terminal_address(address)?;
+    label_herdr_terminal(address, id, workspace_id, environment).await?;
+    Ok(address.to_owned())
+}
+
+async fn herdr_terminal_arguments(
+    folder: &str,
+    environment: &HashMap<String, String>,
+) -> anyhow::Result<(&'static str, serde_json::Value)> {
+    let layout = desktop_command("herdr-app", &["ls"]).await?;
+    let layout: serde_json::Value =
+        serde_json::from_slice(&layout).context("Could not parse Herdr Desktop spaces")?;
+    let spaces = layout
+        .get("spaces")
+        .unwrap_or(&layout)
+        .as_array()
+        .context("Could not read Herdr Desktop spaces")?;
+    let space = spaces
+        .iter()
+        .find(|space| {
+            space["folder"].as_str() == Some(folder)
+                && space["machine"].as_str().unwrap_or_default().is_empty()
+        })
+        .and_then(|space| space["id"].as_str());
+    let mut arguments = serde_json::json!({"folder": folder, "focus": false});
+    if !environment.is_empty() {
+        arguments["argv"] = serde_json::json!(herdr_shell_arguments(environment));
+    }
+    if let Some(space) = space {
+        arguments["space"] = space.into();
+        return Ok(("tab.new", arguments));
+    }
+    Ok(("space.new", arguments))
+}
+
+fn herdr_shell_arguments(environment: &HashMap<String, String>) -> Vec<String> {
+    let mut argv = vec!["/usr/bin/env".to_owned()];
+    argv.extend(
+        environment
+            .iter()
+            .map(|(name, value)| format!("{name}={value}")),
+    );
+    argv.push(util::shell::get_system_shell());
+    argv.push("-l".to_owned());
+    argv
+}
+
+async fn label_herdr_terminal(
+    address: &str,
+    id: TerminalId,
+    workspace_id: Option<WorkspaceId>,
+    environment: &HashMap<String, String>,
+) -> anyhow::Result<()> {
+    let thread_label = format!("zed.thread={id}");
+    let workspace_label = workspace_id.map(|id| format!("zed.workspace_id={}", i64::from(id)));
+    let address_label = environment
+        .get("MIZED_MCP_ADRESS")
+        .map(|address| format!("zed.mcp_address={address}"));
+    let mut labels = vec!["label", address, &thread_label];
+    labels.extend(workspace_label.as_deref());
+    labels.extend(address_label.as_deref());
+    desktop_command("hc", &labels).await?;
+    Ok(())
+}
+
+async fn verify_mcp_address(terminal: &str, mcp_address: Option<&str>) -> anyhow::Result<()> {
+    let reply = desktop_command("hc", &["get", terminal, "--json"]).await?;
+    let metadata: serde_json::Value = serde_json::from_slice(&reply)
+        .with_context(|| format!("Could not parse Herdr terminal {terminal} metadata"))?;
+    let address = metadata["labels"]["zed.mcp_address"].as_str();
+    verify_terminal_mcp_address(terminal, address, mcp_address)
+}
+
+fn verify_terminal_mcp_address(
+    terminal: &str,
+    address: Option<&str>,
+    mcp_address: Option<&str>,
+) -> anyhow::Result<()> {
+    if let Some(address) = address {
         anyhow::ensure!(
             Some(address) == mcp_address,
             "Herdr terminal {terminal} uses a different miZed MCP address. Open a new terminal."
+        );
+    } else if let Some(address) = mcp_address {
+        let default_address = paths::home_dir().join(".mized-mcp-address");
+        anyhow::ensure!(
+            Path::new(address) == default_address,
+            "Herdr terminal {terminal} has no miZed MCP address. Open a new terminal."
         );
     }
     Ok(())
@@ -306,6 +352,24 @@ fn verify_mcp_address(terminal: &str, mcp_address: Option<&String>) -> anyhow::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_accepts_its_mcp_address() {
+        let address = "/tmp/mized-address";
+        assert!(verify_terminal_mcp_address("t1", Some(address), Some(address)).is_ok());
+    }
+
+    #[test]
+    fn terminal_rejects_a_different_mcp_address() {
+        assert!(
+            verify_terminal_mcp_address("t1", Some("/tmp/first"), Some("/tmp/second")).is_err()
+        );
+    }
+
+    #[test]
+    fn unlabelled_terminal_rejects_a_custom_mcp_address() {
+        assert!(verify_terminal_mcp_address("t1", None, Some("/tmp/custom")).is_err());
+    }
 
     #[test]
     fn claude_triage_sets_status_after_completion() {

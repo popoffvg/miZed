@@ -293,7 +293,6 @@ mod unix {
 
             let directory =
                 tempfile::tempdir().context("Could not create the test MCP socket folder")?;
-            let address_file = directory.path().join("address");
             let first_path = directory.path().join("first.sock");
             let next_path = directory.path().join("next.sock");
             let first_listener = UnixListener::bind(&first_path).with_context(|| {
@@ -308,6 +307,7 @@ mod unix {
                     next_path.display()
                 )
             })?;
+            let address_file = directory.path().join("address");
             fs::write(&address_file, first_path.as_os_str().as_bytes()).with_context(|| {
                 format!(
                     "Could not publish the first test address {}",
@@ -333,7 +333,10 @@ mod unix {
             assert_eq!(
                 socket
                     .peer_addr()
-                    .context("Could not read the test MCP peer address")?
+                    .with_context(|| format!(
+                        "Could not read the test MCP peer address {}",
+                        next_path.display()
+                    ))?
                     .as_pathname(),
                 Some(next_path.as_path())
             );

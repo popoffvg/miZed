@@ -23,8 +23,12 @@ use super::{
 fn address_file_has_one_publisher() -> anyhow::Result<()> {
     let directory = tempfile::tempdir().context("Could not create the test address folder")?;
     let address_file = directory.path().join("address");
-    let first = super::reserve_address_file(&address_file)?
-        .context("Could not reserve the first address file")?;
+    let first = super::reserve_address_file(&address_file)?.with_context(|| {
+        format!(
+            "Could not reserve the first address file {}",
+            address_file.display()
+        )
+    })?;
     super::publish_mcp_address(&address_file, Path::new("/test/socket"))?;
 
     let second = super::reserve_address_file(&address_file)?;

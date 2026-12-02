@@ -9,6 +9,7 @@ use std::{
     io::Write as _,
     os::unix::{fs::OpenOptionsExt as _, net::UnixStream},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -34,11 +35,15 @@ impl Global for MizedMcpServer {}
 
 struct McpAddressReservation {
     path: PathBuf,
-    _lock: Option<File>,
-    _temporary: Option<tempfile::TempDir>,
+    _owner: McpAddressOwner,
 }
 
 impl Global for McpAddressReservation {}
+
+enum McpAddressOwner {
+    Persistent { _lock: File },
+    Temporary { _directory: tempfile::TempDir },
+}
 
 #[derive(Deserialize, JsonSchema)]
 struct WorkspaceTarget {
@@ -66,51 +71,68 @@ pub(super) fn start_mized_server(cx: &mut App) {
     set_terminal_mcp_address(&address_file, cx);
     cx.set_global(address);
     cx.spawn(async move |cx| {
-        let mut server = McpServer::new(cx).await?;
-        server.handle_request::<Initialize>(|request, _| {
-            let protocol_version = if supports_protocol_version(&request.protocol_version) {
-                request.protocol_version
-            } else {
-                ProtocolVersion(LATEST_PROTOCOL_VERSION.to_owned())
-            };
-            Task::ready(Ok(InitializeResponse {
-                protocol_version,
-                capabilities: ServerCapabilities {
-                    tools: Some(ToolsCapabilities { list_changed: None }),
-                    ..Default::default()
-                },
-                server_info: Implementation {
-                    name: "miZed".to_owned(),
-                    title: None,
-                    version: env!("CARGO_PKG_VERSION").to_owned(),
-                    description: None,
-                },
-                meta: None,
-            }))
-        });
-        server.handle_request::<McpPing>(|_, _| Task::ready(Ok(json!({}))));
-        server.add_tool(comment_tools::AddComment);
-        server.add_tool(comment_tools::EditComment);
-        server.add_tool(comment_tools::ReadComment);
-        server.add_tool(comment_tools::ListComments);
-        server.add_tool(comment_tools::ClearComments);
-        server.add_tool(file_handoff::OpenFile);
-        server.add_tool(file_handoff::OpenMultibuffer);
-        server.add_tool(file_handoff::OpenDraft);
-        server.add_tool(workspace_switch::ListWorkspaces);
-        server.add_tool(workspace_switch::SwitchWorkspace);
-        server.add_tool(workspace_switch::ListRepositories);
-        server.add_tool(workspace_switch::SwitchRepository);
-        server.add_tool(workspace_switch::ListBranches);
-        server.add_tool(workspace_switch::SwitchBranch);
-
-        let socket_path = server.socket_path().to_owned();
-        cx.background_spawn(async move { publish_mcp_address(&address_file, &socket_path) })
-            .await?;
-        cx.update(|cx| cx.set_global(MizedMcpServer { _server: server }));
-        anyhow::Ok(())
+        let mut retry_delay = Duration::from_secs(1);
+        loop {
+            match start_mcp_server(&address_file, cx).await {
+                Ok(server) => {
+                    cx.update(|cx| cx.set_global(MizedMcpServer { _server: server }));
+                    return anyhow::Ok(());
+                }
+                Err(error) => log::warn!("Could not start the miZed MCP server: {error:#}"),
+            }
+            cx.background_executor().timer(retry_delay).await;
+            retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
+        }
     })
     .detach_and_log_err(cx);
+}
+
+async fn start_mcp_server(address_file: &Path, cx: &mut gpui::AsyncApp) -> Result<McpServer> {
+    let mut server = McpServer::new(cx)
+        .await
+        .context("Could not create the miZed MCP server")?;
+    server.handle_request::<Initialize>(|request, _| {
+        let protocol_version = if supports_protocol_version(&request.protocol_version) {
+            request.protocol_version
+        } else {
+            ProtocolVersion(LATEST_PROTOCOL_VERSION.to_owned())
+        };
+        Task::ready(Ok(InitializeResponse {
+            protocol_version,
+            capabilities: ServerCapabilities {
+                tools: Some(ToolsCapabilities { list_changed: None }),
+                ..Default::default()
+            },
+            server_info: Implementation {
+                name: "miZed".to_owned(),
+                title: None,
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                description: None,
+            },
+            meta: None,
+        }))
+    });
+    server.handle_request::<McpPing>(|_, _| Task::ready(Ok(json!({}))));
+    server.add_tool(comment_tools::AddComment);
+    server.add_tool(comment_tools::EditComment);
+    server.add_tool(comment_tools::ReadComment);
+    server.add_tool(comment_tools::ListComments);
+    server.add_tool(comment_tools::ClearComments);
+    server.add_tool(file_handoff::OpenFile);
+    server.add_tool(file_handoff::OpenMultibuffer);
+    server.add_tool(file_handoff::OpenDraft);
+    server.add_tool(workspace_switch::ListWorkspaces);
+    server.add_tool(workspace_switch::SwitchWorkspace);
+    server.add_tool(workspace_switch::ListRepositories);
+    server.add_tool(workspace_switch::SwitchRepository);
+    server.add_tool(workspace_switch::ListBranches);
+    server.add_tool(workspace_switch::SwitchBranch);
+
+    let socket_path = server.socket_path().to_owned();
+    let address_file = address_file.to_owned();
+    cx.background_spawn(async move { publish_mcp_address(&address_file, &socket_path) })
+        .await?;
+    Ok(server)
 }
 
 fn set_terminal_mcp_address(address_file: &Path, cx: &mut App) {
@@ -132,7 +154,10 @@ fn reserve_mcp_address() -> Result<McpAddressReservation> {
         Ok(None) => log::warn!("Another miZed instance uses the requested MCP address file"),
         Err(error) => log::warn!("Could not use the requested miZed MCP address: {error:#}"),
     }
+    reserve_temporary_mcp_address()
+}
 
+fn reserve_temporary_mcp_address() -> Result<McpAddressReservation> {
     let directory = tempfile::Builder::new()
         .prefix("mized-mcp-address-")
         .tempdir()
@@ -146,12 +171,30 @@ fn reserve_mcp_address() -> Result<McpAddressReservation> {
     publish_mcp_address(&path, Path::new(""))?;
     Ok(McpAddressReservation {
         path,
-        _lock: None,
-        _temporary: Some(directory),
+        _owner: McpAddressOwner::Temporary {
+            _directory: directory,
+        },
     })
 }
 
 fn reserve_address_file(path: &Path) -> Result<Option<McpAddressReservation>> {
+    let Some(lock) = try_lock_mcp_address(path)? else {
+        return Ok(None);
+    };
+    if let Ok(address) = fs::read_to_string(path) {
+        let connection = UnixStream::connect(address);
+        if connection.is_ok() {
+            return Ok(None);
+        }
+    }
+    publish_mcp_address(path, Path::new(""))?;
+    Ok(Some(McpAddressReservation {
+        path: path.to_owned(),
+        _owner: McpAddressOwner::Persistent { _lock: lock },
+    }))
+}
+
+fn try_lock_mcp_address(path: &Path) -> Result<Option<File>> {
     let mut lock_path = path.as_os_str().to_os_string();
     lock_path.push(".lock");
     let lock = OpenOptions::new()
@@ -167,28 +210,15 @@ fn reserve_address_file(path: &Path) -> Result<Option<McpAddressReservation>> {
             )
         })?;
     match lock.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Ok(None),
-        Err(fs::TryLockError::Error(error)) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "Could not lock the miZed MCP address file {}",
-                    path.display()
-                )
-            });
-        }
+        Ok(()) => Ok(Some(lock)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error).with_context(|| {
+            format!(
+                "Could not lock the miZed MCP address file {}",
+                path.display()
+            )
+        }),
     }
-    if let Ok(address) = fs::read_to_string(path)
-        && UnixStream::connect(address).is_ok()
-    {
-        return Ok(None);
-    }
-    publish_mcp_address(path, Path::new(""))?;
-    Ok(Some(McpAddressReservation {
-        path: path.to_owned(),
-        _lock: Some(lock),
-        _temporary: None,
-    }))
 }
 
 fn mcp_address_file() -> Result<PathBuf> {
