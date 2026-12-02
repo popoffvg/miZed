@@ -23,15 +23,15 @@ use super::{
 fn address_file_has_one_publisher() -> anyhow::Result<()> {
     let directory = tempfile::tempdir().context("Could not create the test address folder")?;
     let address_file = directory.path().join("address");
-    let first = super::reserve_address_file(&address_file)?.with_context(|| {
+    let first = reserve_test_address(&address_file)?.with_context(|| {
         format!(
             "Could not reserve the first address file {}",
             address_file.display()
         )
     })?;
-    super::publish_mcp_address(&address_file, Path::new("/test/socket"))?;
+    publish_test_address(&address_file, Path::new("/test/socket"))?;
 
-    let second = super::reserve_address_file(&address_file)?;
+    let second = reserve_test_address(&address_file)?;
 
     assert!(second.is_none());
     assert_eq!(
@@ -57,9 +57,9 @@ fn address_file_preserves_a_live_legacy_socket() -> anyhow::Result<()> {
         )
     })?;
     let address_file = directory.path().join("address");
-    super::publish_mcp_address(&address_file, &socket_path)?;
+    publish_test_address(&address_file, &socket_path)?;
 
-    let reservation = super::reserve_address_file(&address_file)?;
+    let reservation = reserve_test_address(&address_file)?;
 
     assert!(reservation.is_none());
     drop(listener);
@@ -78,12 +78,27 @@ fn address_file_can_reuse_a_stale_socket_path() -> anyhow::Result<()> {
     })?;
     drop(listener);
     let address_file = directory.path().join("address");
-    super::publish_mcp_address(&address_file, &socket_path)?;
+    publish_test_address(&address_file, &socket_path)?;
 
-    let reservation = super::reserve_address_file(&address_file)?;
+    let reservation = reserve_test_address(&address_file)?;
 
     assert!(reservation.is_some());
     Ok(())
+}
+
+fn reserve_test_address(path: &Path) -> anyhow::Result<Option<super::McpAddressReservation>> {
+    super::reserve_address_file(path)
+        .with_context(|| format!("Could not reserve test MCP address {}", path.display()))
+}
+
+fn publish_test_address(path: &Path, socket_path: &Path) -> anyhow::Result<()> {
+    super::publish_mcp_address(path, socket_path).with_context(|| {
+        format!(
+            "Could not publish test MCP address {} for {}",
+            path.display(),
+            socket_path.display()
+        )
+    })
 }
 
 fn init_test(cx: &mut TestAppContext) {

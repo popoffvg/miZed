@@ -277,8 +277,16 @@ async fn herdr_terminal_arguments(
     environment: &HashMap<String, String>,
 ) -> anyhow::Result<(&'static str, serde_json::Value)> {
     let layout = desktop_command("herdr-app", &["ls"]).await?;
+    build_herdr_terminal_arguments(&layout, folder, environment)
+}
+
+fn build_herdr_terminal_arguments(
+    layout: &[u8],
+    folder: &str,
+    environment: &HashMap<String, String>,
+) -> anyhow::Result<(&'static str, serde_json::Value)> {
     let layout: serde_json::Value =
-        serde_json::from_slice(&layout).context("Could not parse Herdr Desktop spaces")?;
+        serde_json::from_slice(layout).context("Could not parse Herdr Desktop spaces")?;
     let spaces = layout
         .get("spaces")
         .unwrap_or(&layout)

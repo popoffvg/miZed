@@ -209,10 +209,18 @@ fn address_has_live_socket(path: &Path) -> Result<bool> {
     let address = socket2::SockAddr::unix(socket_path)
         .with_context(|| format!("Invalid miZed MCP socket path {}", socket_path.display()))?;
     let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
-        .context("Could not create a miZed MCP address probe socket")?;
-    socket
-        .set_nonblocking(true)
-        .context("Could not set the miZed MCP address probe to nonblocking")?;
+        .with_context(|| {
+            format!(
+                "Could not create a miZed MCP address probe socket for {}",
+                socket_path.display()
+            )
+        })?;
+    socket.set_nonblocking(true).with_context(|| {
+        format!(
+            "Could not set the miZed MCP address probe to nonblocking for {}",
+            socket_path.display()
+        )
+    })?;
     match socket.connect(&address) {
         Ok(()) => Ok(true),
         Err(error)
