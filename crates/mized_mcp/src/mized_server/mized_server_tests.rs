@@ -1,5 +1,6 @@
 use std::{cell::Cell, path::Path, rc::Rc};
 
+use anyhow::Context as _;
 use context_server::listener::McpServerTool;
 use fs::FakeFs;
 use gpui::{TestAppContext, VisualTestContext};
@@ -17,6 +18,25 @@ use super::{
         SwitchWorkspace,
     },
 };
+
+#[test]
+fn address_file_has_one_publisher() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir().context("Could not create the test address folder")?;
+    let address_file = directory.path().join("address");
+    let first = super::reserve_address_file(&address_file)?
+        .context("Could not reserve the first address file")?;
+    super::publish_mcp_address(&address_file, Path::new("/test/socket"))?;
+
+    let second = super::reserve_address_file(&address_file)?;
+
+    assert!(second.is_none());
+    assert_eq!(
+        std::fs::read_to_string(&address_file).context("Could not read the test address file")?,
+        "/test/socket"
+    );
+    drop(first);
+    Ok(())
+}
 
 fn init_test(cx: &mut TestAppContext) {
     cx.update(|cx| {

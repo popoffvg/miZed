@@ -205,7 +205,9 @@ pub(crate) async fn attach_program(
     directory: Option<&Path>,
     environment: &HashMap<String, String>,
 ) -> anyhow::Result<task::Shell> {
+    let mcp_address = environment.get("MIZED_MCP_ADRESS");
     let address = if let Some(existing) = existing {
+        verify_mcp_address(existing, mcp_address)?;
         terminal_address(existing)?.to_owned()
     } else {
         anyhow::ensure!(
@@ -256,8 +258,10 @@ pub(crate) async fn attach_program(
         )?;
         let thread_label = format!("zed.thread={id}");
         let workspace_label = workspace_id.map(|id| format!("zed.workspace_id={}", i64::from(id)));
+        let address_label = mcp_address.map(|address| format!("zed.mcp_address={address}"));
         let mut labels = vec!["label", address, &thread_label];
         labels.extend(workspace_label.as_deref());
+        labels.extend(address_label.as_deref());
         desktop_command("hc", &labels).await?;
         address.to_owned()
     };
@@ -273,6 +277,30 @@ pub(crate) async fn attach_program(
         ],
         title_override: None,
     })
+}
+
+fn verify_mcp_address(terminal: &str, mcp_address: Option<&String>) -> anyhow::Result<()> {
+    let path = core_directory().join("terminals.json");
+    let contents = std::fs::read(&path).with_context(|| {
+        format!(
+            "Could not read Herdr Desktop terminal metadata at {}",
+            path.display()
+        )
+    })?;
+    let snapshot: CoreSnapshot = serde_json::from_slice(&contents)
+        .context("Could not parse Herdr Desktop terminal metadata")?;
+    if let Some(entry) = snapshot
+        .terminals
+        .values()
+        .find(|entry| entry.address == terminal)
+        && let Some(address) = entry.labels.get("zed.mcp_address")
+    {
+        anyhow::ensure!(
+            Some(address) == mcp_address,
+            "Herdr terminal {terminal} uses a different miZed MCP address. Open a new terminal."
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -5,7 +5,9 @@ mod mized_server_tests;
 mod workspace_switch;
 
 use std::{
+    fs::{self, File, OpenOptions},
     io::Write as _,
+    os::unix::{fs::OpenOptionsExt as _, net::UnixStream},
     path::{Path, PathBuf},
 };
 
@@ -30,6 +32,14 @@ struct MizedMcpServer {
 
 impl Global for MizedMcpServer {}
 
+struct McpAddressReservation {
+    path: PathBuf,
+    _lock: Option<File>,
+    _temporary: Option<tempfile::TempDir>,
+}
+
+impl Global for McpAddressReservation {}
+
 #[derive(Deserialize, JsonSchema)]
 struct WorkspaceTarget {
     /// ID of an open miZed workspace. Defaults to the active local workspace.
@@ -45,16 +55,16 @@ impl Request for McpPing {
 }
 
 pub(super) fn start_mized_server(cx: &mut App) {
-    let address_file = mcp_address_file();
-    if let Ok(address_file) = &address_file
-        && let Some(address) = address_file.to_str()
-    {
-        cx.set_global(terminal::LocalTerminalEnvironment(
-            [("MIZED_MCP_ADRESS".to_owned(), address.to_owned())]
-                .into_iter()
-                .collect(),
-        ));
-    }
+    let address = match reserve_mcp_address() {
+        Ok(address) => address,
+        Err(error) => {
+            log::error!("Could not reserve the miZed MCP address: {error:#}");
+            return;
+        }
+    };
+    let address_file = address.path.clone();
+    set_terminal_mcp_address(&address_file, cx);
+    cx.set_global(address);
     cx.spawn(async move |cx| {
         let mut server = McpServer::new(cx).await?;
         server.handle_request::<Initialize>(|request, _| {
@@ -95,12 +105,90 @@ pub(super) fn start_mized_server(cx: &mut App) {
         server.add_tool(workspace_switch::SwitchBranch);
 
         let socket_path = server.socket_path().to_owned();
-        cx.background_spawn(async move { publish_mcp_address(&address_file?, &socket_path) })
+        cx.background_spawn(async move { publish_mcp_address(&address_file, &socket_path) })
             .await?;
         cx.update(|cx| cx.set_global(MizedMcpServer { _server: server }));
         anyhow::Ok(())
     })
     .detach_and_log_err(cx);
+}
+
+fn set_terminal_mcp_address(address_file: &Path, cx: &mut App) {
+    let environment = [
+        ("MIZED".to_owned(), "1".to_owned()),
+        (
+            "MIZED_MCP_ADRESS".to_owned(),
+            address_file.to_string_lossy().into_owned(),
+        ),
+    ];
+    cx.set_global(terminal::LocalTerminalEnvironment(
+        environment.into_iter().collect(),
+    ));
+}
+
+fn reserve_mcp_address() -> Result<McpAddressReservation> {
+    match mcp_address_file().and_then(|path| reserve_address_file(&path)) {
+        Ok(Some(reservation)) => return Ok(reservation),
+        Ok(None) => log::warn!("Another miZed instance uses the requested MCP address file"),
+        Err(error) => log::warn!("Could not use the requested miZed MCP address: {error:#}"),
+    }
+
+    let directory = tempfile::Builder::new()
+        .prefix("mized-mcp-address-")
+        .tempdir()
+        .context("Could not create a private miZed MCP address folder")?;
+    let path = directory.path().join("address");
+    ensure!(
+        path.to_str().is_some(),
+        "The miZed MCP address path must use UTF-8: {}",
+        path.display()
+    );
+    publish_mcp_address(&path, Path::new(""))?;
+    Ok(McpAddressReservation {
+        path,
+        _lock: None,
+        _temporary: Some(directory),
+    })
+}
+
+fn reserve_address_file(path: &Path) -> Result<Option<McpAddressReservation>> {
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .with_context(|| {
+            format!(
+                "Could not open the miZed MCP address lock {}",
+                Path::new(&lock_path).display()
+            )
+        })?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(fs::TryLockError::Error(error)) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "Could not lock the miZed MCP address file {}",
+                    path.display()
+                )
+            });
+        }
+    }
+    if let Ok(address) = fs::read_to_string(path)
+        && UnixStream::connect(address).is_ok()
+    {
+        return Ok(None);
+    }
+    publish_mcp_address(path, Path::new(""))?;
+    Ok(Some(McpAddressReservation {
+        path: path.to_owned(),
+        _lock: Some(lock),
+        _temporary: None,
+    }))
 }
 
 fn mcp_address_file() -> Result<PathBuf> {
@@ -112,7 +200,13 @@ fn mcp_address_file() -> Result<PathBuf> {
     };
     ensure!(
         address_file.is_absolute(),
-        "Use an absolute miZed MCP address path"
+        "Use an absolute miZed MCP address path: {}",
+        address_file.display()
+    );
+    ensure!(
+        address_file.to_str().is_some(),
+        "The miZed MCP address path must use UTF-8: {}",
+        address_file.display()
     );
     Ok(address_file)
 }

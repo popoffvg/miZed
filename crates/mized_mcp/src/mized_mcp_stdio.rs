@@ -6,13 +6,14 @@ fn main() -> anyhow::Result<()> {
 #[cfg(unix)]
 mod unix {
     use std::{
-        ffi::OsStr,
+        ffi::{OsStr, OsString},
         fs,
         io::{self, BufRead as _, BufReader, Read as _, Write as _},
         os::unix::{ffi::OsStrExt as _, net::UnixStream},
         path::{Path, PathBuf},
         sync::Arc,
         thread,
+        time::Duration,
     };
 
     use anyhow::{Context as _, Result, bail, ensure};
@@ -49,6 +50,39 @@ mod unix {
             writeln!(io::stdout().lock(), "{USAGE}")?;
             return Ok(());
         }
+        let address_file = select_mcp_address_file(explicit_address)?;
+        let request = parse_mcp_request(command, arguments)?;
+        match request {
+            Some((method, parameters)) => {
+                let socket = connect_mcp_socket(&address_file)?;
+                run_mcp_request(socket, method, parameters)
+            }
+            None => bridge_mcp_stdio(move || connect_mcp_socket(&address_file)),
+        }
+    }
+
+    fn select_mcp_address_file(explicit_address: Option<PathBuf>) -> Result<PathBuf> {
+        let terminal_address = std::env::var_os("MIZED_MCP_ADRESS").filter(|path| !path.is_empty());
+        if let Some(path) = terminal_address {
+            return Ok(path.into());
+        }
+        if let Some(path) = explicit_address {
+            return Ok(path);
+        }
+        if let Some(path) =
+            std::env::var_os("MIZED_MCP_ADDRESS_FILE").filter(|path| !path.is_empty())
+        {
+            return Ok(path.into());
+        }
+        let home = std::env::home_dir()
+            .context("Could not select the miZed MCP address file: no home folder")?;
+        Ok(home.join(".mized-mcp-address"))
+    }
+
+    fn parse_mcp_request(
+        command: Option<OsString>,
+        mut arguments: impl Iterator<Item = OsString>,
+    ) -> Result<Option<(&'static str, Value)>> {
         let request = match command {
             None => None,
             Some(command) if command == "list" && arguments.next().is_none() => {
@@ -85,22 +119,20 @@ mod unix {
             _ => bail!("{USAGE}"),
         };
 
-        let address_file = std::env::var_os("MIZED_MCP_ADRESS")
-            .map(PathBuf::from)
-            .or(explicit_address)
-            .or_else(|| std::env::var_os("MIZED_MCP_ADDRESS_FILE").map(PathBuf::from))
-            .or_else(|| std::env::home_dir().map(|home| home.join(".mized-mcp-address")))
-            .context("Could not select a miZed MCP address file")?;
-        match request {
-            Some((method, parameters)) => {
-                let socket = connect_mcp_socket(&address_file)?;
-                run_mcp_request(socket, method, parameters)
-            }
-            None => bridge_mcp_stdio(move || connect_mcp_socket(&address_file)),
-        }
+        Ok(request)
     }
 
     fn connect_mcp_socket(address_file: &Path) -> Result<UnixStream> {
+        for _ in 0..20 {
+            match connect_mcp_socket_once(address_file) {
+                Ok(socket) => return Ok(socket),
+                Err(_) => thread::sleep(Duration::from_millis(100)),
+            }
+        }
+        connect_mcp_socket_once(address_file)
+    }
+
+    fn connect_mcp_socket_once(address_file: &Path) -> Result<UnixStream> {
         let address = fs::read(address_file).with_context(|| {
             format!(
                 "Could not read the miZed MCP address from {}",
@@ -259,20 +291,52 @@ mod unix {
         fn address_file_selects_new_socket_after_restart() -> Result<()> {
             use std::os::unix::net::UnixListener;
 
-            let directory = tempfile::tempdir()?;
+            let directory =
+                tempfile::tempdir().context("Could not create the test MCP socket folder")?;
             let address_file = directory.path().join("address");
             let first_path = directory.path().join("first.sock");
             let next_path = directory.path().join("next.sock");
-            let first_listener = UnixListener::bind(&first_path)?;
-            let next_listener = UnixListener::bind(&next_path)?;
-            fs::write(&address_file, first_path.as_os_str().as_bytes())?;
+            let first_listener = UnixListener::bind(&first_path).with_context(|| {
+                format!(
+                    "Could not bind the first test socket {}",
+                    first_path.display()
+                )
+            })?;
+            let next_listener = UnixListener::bind(&next_path).with_context(|| {
+                format!(
+                    "Could not bind the next test socket {}",
+                    next_path.display()
+                )
+            })?;
+            fs::write(&address_file, first_path.as_os_str().as_bytes()).with_context(|| {
+                format!(
+                    "Could not publish the first test address {}",
+                    address_file.display()
+                )
+            })?;
             drop(first_listener);
-            fs::remove_file(first_path)?;
+            fs::remove_file(&first_path).with_context(|| {
+                format!(
+                    "Could not remove the first test socket {}",
+                    first_path.display()
+                )
+            })?;
 
-            fs::write(&address_file, next_path.as_os_str().as_bytes())?;
+            fs::write(&address_file, next_path.as_os_str().as_bytes()).with_context(|| {
+                format!(
+                    "Could not publish the next test address {}",
+                    address_file.display()
+                )
+            })?;
             let socket = connect_mcp_socket(&address_file)?;
 
-            assert_eq!(socket.peer_addr()?.as_pathname(), Some(next_path.as_path()));
+            assert_eq!(
+                socket
+                    .peer_addr()
+                    .context("Could not read the test MCP peer address")?
+                    .as_pathname(),
+                Some(next_path.as_path())
+            );
             drop(next_listener);
             Ok(())
         }

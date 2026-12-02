@@ -11124,6 +11124,7 @@ dependencies = [
  "gpui",
  "language",
  "line_comments",
+ "log",
  "project",
  "remote_connection",
  "schemars 1.0.4",

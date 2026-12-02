@@ -26,6 +26,7 @@ editor.workspace = true
 futures.workspace = true
 language.workspace = true
 line_comments.workspace = true
+log.workspace = true
 project.workspace = true
 schemars.workspace = true
 serde.workspace = true
