@@ -11131,6 +11131,7 @@ dependencies = [
  "serde_json",
  "settings",
  "tempfile",
+ "terminal",
  "theme",
  "theme_settings",
  "workspace",

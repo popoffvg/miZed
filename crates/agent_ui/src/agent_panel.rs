@@ -2108,6 +2108,10 @@ impl AgentPanel {
         let workspace = self.workspace.clone();
         let workspace_id = self.workspace_id;
         let project = self.project.downgrade();
+        let terminal_environment = cx
+            .try_global::<terminal::LocalTerminalEnvironment>()
+            .map(|environment| environment.0.clone())
+            .unwrap_or_default();
 
         cx.spawn_in(window, async move |this, cx| {
             let spawn = async {
@@ -2118,6 +2122,7 @@ impl AgentPanel {
                         name.as_deref(),
                         created_at.is_some(),
                         terminal_working_directory.as_deref(),
+                        &terminal_environment,
                     )
                     .await?;
                     let terminal = project

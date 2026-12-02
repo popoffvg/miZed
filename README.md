@@ -116,21 +116,33 @@ Run `hc get "$HC_TERMINAL_ID" --json` in a new miZed Herdr terminal. Find the `z
 
 ### miZed MCP
 
-Build miZed and the MCP bridge from the checkout. Use `$HOME/.mized-mcp-address` for miZed and the bridge. Quit any other miZed instance that uses that file before you start miZed.
+miZed starts its MCP server on Unix and writes the socket path to `$HOME/.mized-mcp-address`. Set `MIZED_MCP_ADDRESS_FILE` to an absolute path to use a different address file. Use a separate address file for each miZed instance that runs at the same time.
+
+New local terminals, including Herdr agent terminals, get `MIZED_MCP_ADRESS` with the address file path. The bridge reads the file for each request. The address file stays the same when miZed restarts. The socket path can change. The bridge uses this terminal value before any explicit address file argument.
+
+Build miZed and the MCP bridge from the checkout. Start miZed as usual.
 
 ```sh
 cargo build --locked -p zed -p mized_mcp --bin zed --bin mized-mcp
-MIZED_MCP_ADDRESS_FILE="$HOME/.mized-mcp-address" ./target/debug/zed "$PWD"
+./target/debug/zed "$PWD"
 ```
 
-Add this entry to your Codex configuration. Replace the two paths with absolute paths. Start a new Codex session after you save the configuration.
+Add this entry to your Codex configuration. Replace the command path with an absolute path. Start a new Codex session after you save the configuration.
 
 ```toml
 [mcp_servers.mized]
 command = "/path/to/zed/target/debug/mized-mcp"
-args = ["/path/to/home/.mized-mcp-address"]
+env_vars = ["MIZED_MCP_ADRESS"]
 tool_timeout_sec = 900
 ```
+
+Register the same bridge with Claude Code:
+
+```sh
+claude mcp add --scope user mized -- /path/to/zed/target/debug/mized-mcp
+```
+
+In a new miZed terminal, run `mized-mcp list` to check the connection. Outside miZed, the bridge uses `MIZED_MCP_ADDRESS_FILE` or `$HOME/.mized-mcp-address` by default.
 
 After miZed restarts, the bridge connects again on the next request. If miZed interrupts a comment write, check the comment store before you retry.
 
@@ -166,12 +178,7 @@ Use `list` to get the tool names and input schemas. Omit the JSON argument for a
 
 #### Use MCP with the macOS release
 
-Download the CLI archive from the same release as the app. Extract `mized-mcp` into a directory on your `PATH`. Quit miZed before you start it with the address file set.
-
-```sh
-MIZED_MCP_ADDRESS_FILE="$HOME/.mized-mcp-address" \
-  /Applications/miZed.app/Contents/MacOS/zed "$PWD" &
-```
+Download the CLI archive from the same release as the app. Extract `mized-mcp` into a directory on your `PATH`. Open miZed from Applications.
 
 After miZed opens, check the connection.
 

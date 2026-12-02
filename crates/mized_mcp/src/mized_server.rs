@@ -4,7 +4,10 @@ mod file_handoff;
 mod mized_server_tests;
 mod workspace_switch;
 
-use std::{io::Write as _, path::Path};
+use std::{
+    io::Write as _,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context as _, Result, ensure};
 use context_server::{
@@ -42,9 +45,16 @@ impl Request for McpPing {
 }
 
 pub(super) fn start_mized_server(cx: &mut App) {
-    let Some(address_file) = std::env::var_os("MIZED_MCP_ADDRESS_FILE") else {
-        return;
-    };
+    let address_file = mcp_address_file();
+    if let Ok(address_file) = &address_file
+        && let Some(address) = address_file.to_str()
+    {
+        cx.set_global(terminal::LocalTerminalEnvironment(
+            [("MIZED_MCP_ADRESS".to_owned(), address.to_owned())]
+                .into_iter()
+                .collect(),
+        ));
+    }
     cx.spawn(async move |cx| {
         let mut server = McpServer::new(cx).await?;
         server.handle_request::<Initialize>(|request, _| {
@@ -85,14 +95,26 @@ pub(super) fn start_mized_server(cx: &mut App) {
         server.add_tool(workspace_switch::SwitchBranch);
 
         let socket_path = server.socket_path().to_owned();
-        cx.background_spawn(
-            async move { publish_mcp_address(Path::new(&address_file), &socket_path) },
-        )
-        .await?;
+        cx.background_spawn(async move { publish_mcp_address(&address_file?, &socket_path) })
+            .await?;
         cx.update(|cx| cx.set_global(MizedMcpServer { _server: server }));
         anyhow::Ok(())
     })
     .detach_and_log_err(cx);
+}
+
+fn mcp_address_file() -> Result<PathBuf> {
+    let address_file = match std::env::var_os("MIZED_MCP_ADDRESS_FILE") {
+        Some(address_file) => PathBuf::from(address_file),
+        None => std::env::home_dir()
+            .context("Could not find the home folder for the miZed MCP address")?
+            .join(".mized-mcp-address"),
+    };
+    ensure!(
+        address_file.is_absolute(),
+        "Use an absolute miZed MCP address path"
+    );
+    Ok(address_file)
 }
 
 fn publish_mcp_address(address_file: &Path, socket_path: &Path) -> Result<()> {

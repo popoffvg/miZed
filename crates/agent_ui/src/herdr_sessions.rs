@@ -203,6 +203,7 @@ pub(crate) async fn attach_program(
     existing: Option<&str>,
     restore: bool,
     directory: Option<&Path>,
+    environment: &HashMap<String, String>,
 ) -> anyhow::Result<task::Shell> {
     let address = if let Some(existing) = existing {
         terminal_address(existing)?.to_owned()
@@ -228,6 +229,17 @@ pub(crate) async fn attach_program(
             })
             .and_then(|space| space["id"].as_str());
         let mut arguments = serde_json::json!({"folder": folder, "focus": false});
+        if !environment.is_empty() {
+            let mut argv = vec!["/usr/bin/env".to_owned()];
+            argv.extend(
+                environment
+                    .iter()
+                    .map(|(name, value)| format!("{name}={value}")),
+            );
+            argv.push(util::shell::get_system_shell());
+            argv.push("-l".to_owned());
+            arguments["argv"] = serde_json::json!(argv);
+        }
         let action = if let Some(space) = space {
             arguments["space"] = space.into();
             "tab.new"

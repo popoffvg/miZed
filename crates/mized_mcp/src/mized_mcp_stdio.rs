@@ -10,7 +10,7 @@ mod unix {
         fs,
         io::{self, BufRead as _, BufReader, Read as _, Write as _},
         os::unix::{ffi::OsStrExt as _, net::UnixStream},
-        path::Path,
+        path::{Path, PathBuf},
         sync::Arc,
         thread,
     };
@@ -30,15 +30,22 @@ mod unix {
     use serde::{Serialize, de::DeserializeOwned};
     use serde_json::{Value, json};
 
-    const USAGE: &str = "Usage: mized-mcp ADDRESS_FILE [list | call TOOL [JSON | -]]\n\
+    const USAGE: &str = "Usage: mized-mcp [ADDRESS_FILE] [list | call TOOL [JSON | -]]\n\
         Pass - to read the tool arguments from stdin.\n\
-        Pass only ADDRESS_FILE to start the MCP stdio bridge.";
+        Set MIZED_MCP_ADRESS to select an address file.\n\
+        Omit the command to start the MCP stdio bridge.";
 
     pub(super) fn run_mcp_cli() -> Result<()> {
-        let mut arguments = std::env::args_os().skip(1);
-        let address_file = arguments.next().context(USAGE)?;
+        let mut arguments = std::env::args_os().skip(1).peekable();
+        let explicit_address = if arguments.peek().is_some_and(|argument| {
+            argument != "list" && argument != "call" && argument != "--help"
+        }) {
+            arguments.next().map(PathBuf::from)
+        } else {
+            None
+        };
         let command = arguments.next();
-        if address_file == "--help" || command.as_ref().is_some_and(|command| command == "--help") {
+        if command.as_ref().is_some_and(|command| command == "--help") {
             writeln!(io::stdout().lock(), "{USAGE}")?;
             return Ok(());
         }
@@ -78,15 +85,18 @@ mod unix {
             _ => bail!("{USAGE}"),
         };
 
+        let address_file = std::env::var_os("MIZED_MCP_ADRESS")
+            .map(PathBuf::from)
+            .or(explicit_address)
+            .or_else(|| std::env::var_os("MIZED_MCP_ADDRESS_FILE").map(PathBuf::from))
+            .or_else(|| std::env::home_dir().map(|home| home.join(".mized-mcp-address")))
+            .context("Could not select a miZed MCP address file")?;
         match request {
             Some((method, parameters)) => {
-                let socket = connect_mcp_socket(Path::new(&address_file))?;
+                let socket = connect_mcp_socket(&address_file)?;
                 run_mcp_request(socket, method, parameters)
             }
-            None => {
-                let address_file = Path::new(&address_file).to_path_buf();
-                bridge_mcp_stdio(move || connect_mcp_socket(&address_file))
-            }
+            None => bridge_mcp_stdio(move || connect_mcp_socket(&address_file)),
         }
     }
 
@@ -100,8 +110,8 @@ mod unix {
         let socket_path = Path::new(OsStr::from_bytes(&address));
         UnixStream::connect(socket_path).with_context(|| {
             format!(
-                "Could not connect to miZed MCP at {}",
-                socket_path.display()
+                "Could not connect to miZed MCP at {} (address file {}). Open or restart miZed and retry",
+                socket_path.display(), address_file.display()
             )
         })
     }
@@ -244,6 +254,28 @@ mod unix {
         use context_server::types::LATEST_PROTOCOL_VERSION;
 
         use super::*;
+
+        #[test]
+        fn address_file_selects_new_socket_after_restart() -> Result<()> {
+            use std::os::unix::net::UnixListener;
+
+            let directory = tempfile::tempdir()?;
+            let address_file = directory.path().join("address");
+            let first_path = directory.path().join("first.sock");
+            let next_path = directory.path().join("next.sock");
+            let first_listener = UnixListener::bind(&first_path)?;
+            let next_listener = UnixListener::bind(&next_path)?;
+            fs::write(&address_file, first_path.as_os_str().as_bytes())?;
+            drop(first_listener);
+            fs::remove_file(first_path)?;
+
+            fs::write(&address_file, next_path.as_os_str().as_bytes())?;
+            let socket = connect_mcp_socket(&address_file)?;
+
+            assert_eq!(socket.peer_addr()?.as_pathname(), Some(next_path.as_path()));
+            drop(next_listener);
+            Ok(())
+        }
 
         #[test]
         fn next_request_connects_after_editor_disconnect() -> Result<()> {

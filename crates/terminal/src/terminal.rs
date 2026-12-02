@@ -651,6 +651,10 @@ const DEBUG_TERMINAL_HEIGHT: Pixels = px(30.);
 const DEBUG_CELL_WIDTH: Pixels = px(5.);
 const DEBUG_LINE_HEIGHT: Pixels = px(5.);
 
+pub struct LocalTerminalEnvironment(pub HashMap<String, String>);
+
+impl gpui::Global for LocalTerminalEnvironment {}
+
 /// Inserts Zed-specific environment variables for terminal sessions.
 /// Used by both local terminals and remote terminals (via SSH).
 pub fn insert_zed_terminal_env(
@@ -1109,6 +1113,11 @@ impl TerminalBuilder {
         path_style: PathStyle,
     ) -> Task<Result<TerminalBuilder>> {
         let version = release_channel::AppVersion::global(cx);
+        if !is_remote_terminal
+            && let Some(environment) = cx.try_global::<LocalTerminalEnvironment>()
+        {
+            env.extend(environment.0.clone());
+        }
         let background_executor = cx.background_executor().clone();
         // Headless hosts (e.g. the eval CLI) have no controlling TTY, so PTY
         // allocation / acquiring a controlling terminal fails with `ENOTTY`.
