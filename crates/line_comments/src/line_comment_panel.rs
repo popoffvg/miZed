@@ -469,6 +469,7 @@ impl LineCommentsPanel {
             CommentEntry::Comment(comment) => {
                 let path = comment.path.clone();
                 let line = comment.line;
+                let text = comment.text.clone();
                 let location = match self.layout {
                     CommentLayout::Grouped => line.to_string(),
                     CommentLayout::Flat => format!("{}:{line}", comment_node_name(&path)),
@@ -507,6 +508,7 @@ impl LineCommentsPanel {
                         panel.workspace.clone(),
                         path.clone(),
                         line,
+                        &text,
                         true,
                         window,
                         cx,

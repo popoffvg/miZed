@@ -10,6 +10,7 @@ use editor::{
     test::editor_content_with_blocks,
 };
 use fs::{FakeFs, Fs as _};
+use git_ui::commit_view::CommitView;
 use gpui::{
     Entity, Focusable as _, MouseButton, TestAppContext, VisualContext as _, VisualTestContext,
 };
@@ -545,6 +546,40 @@ async fn test_list_line_comments_searches_and_opens_the_matching_line(cx: &mut T
         assert_eq!(selection.start, Point::new(2, 0));
         assert_eq!(selection.end, selection.start);
     });
+}
+
+#[gpui::test]
+async fn test_comment_read_on_a_commit_opens_the_commit_diff(cx: &mut TestAppContext) {
+    let commit = "a".repeat(40);
+    let (fs, editor, _, mut cx) = open_file(
+        FILE,
+        Some(json!([
+            { "line": 3, "text": format!("rename variable\n\nread on {commit}") },
+        ])),
+        cx,
+    )
+    .await;
+    fs.create_dir(path!("/root/.git").as_ref()).await.unwrap();
+    cx.run_until_parked();
+    editor.update_in(&mut cx, |editor, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx);
+    });
+
+    cx.dispatch_action(ListLineComments);
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let confirm = cx.build_action("menu::Confirm", None).unwrap();
+        window.dispatch_action(confirm, cx);
+    });
+    cx.run_until_parked();
+
+    let workspace = editor.read_with(&cx, |editor, _| editor.workspace().unwrap());
+    let opened_commit = workspace.read_with(&cx, |workspace, cx| {
+        workspace
+            .active_item_as::<CommitView>(cx)
+            .map(|view| view.read(cx).commit_sha().to_string())
+    });
+    assert_eq!(opened_commit, Some(commit));
 }
 
 #[gpui::test]

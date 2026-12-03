@@ -1,16 +1,22 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
+use anyhow::Context as _;
 use editor::Editor;
 use fuzzy_nucleo::{StringMatchCandidate, match_strings};
+use git_ui::commit_view::{CommitView, CommitViewOptions};
 use gpui::{App, Context, DismissEvent, Entity, Task, WeakEntity, Window};
 use language::Point;
 use picker::{Picker, PickerDelegate, PreviewUpdate};
 use ui::{HighlightedLabel, ListItem, ListItemSpacing, prelude::*};
+use util::ResultExt as _;
 use workspace::{Workspace, notifications::NotifyTaskExt as _};
 
 use crate::{
     CommentStoreName, LineComment, ListLineComments, WorkspaceCommentOptions, comment_label,
-    comment_store_selection,
+    comment_commit, comment_store_selection,
 };
 
 pub(crate) fn list_line_comments(
@@ -143,14 +149,25 @@ impl LineCommentMatch {
     }
 }
 
+/// A comment read on a past commit opens the diff of that commit; any other comment opens its file.
 pub(crate) fn open_comment_location<T: 'static>(
     workspace: WeakEntity<Workspace>,
     path: PathBuf,
     line: u32,
+    text: &str,
     focus: bool,
     window: &mut Window,
     cx: &mut Context<T>,
 ) {
+    if let Some(commit) = comment_commit(text) {
+        let opened = open_comment_commit(workspace.clone(), &path, commit, window, cx);
+        if let Err(error) = opened {
+            workspace
+                .update(cx, |workspace, cx| workspace.show_error(error, cx))
+                .log_err();
+        }
+        return;
+    }
     let point = Point::new(line.saturating_sub(1), 0);
     let workspace_handle = workspace.clone();
     let task = cx.spawn_in(window, async move |_, cx| {
@@ -167,6 +184,42 @@ pub(crate) fn open_comment_location<T: 'static>(
         anyhow::Ok(())
     });
     task.detach_and_notify_err(workspace_handle, window, cx);
+}
+
+fn open_comment_commit<T: 'static>(
+    workspace: WeakEntity<Workspace>,
+    path: &Path,
+    commit: &str,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) -> anyhow::Result<()> {
+    let (repository, repo_path) = workspace
+        .read_with(cx, |workspace, cx| {
+            let project = workspace.project().read(cx);
+            let project_path = project.find_project_path(path, cx)?;
+            project
+                .git_store()
+                .read(cx)
+                .repository_and_path_for_project_path(&project_path, cx)
+        })?
+        .with_context(|| {
+            format!(
+                "Open the diff of commit {commit}: {} is not in a repository of this project",
+                path.display()
+            )
+        })?;
+    CommitView::open(
+        commit.to_owned(),
+        repository.downgrade(),
+        workspace,
+        CommitViewOptions {
+            reveal_file: Some(repo_path),
+            ..CommitViewOptions::default()
+        },
+        window,
+        cx,
+    );
+    Ok(())
 }
 
 struct LineCommentPicker {
@@ -219,6 +272,7 @@ impl PickerDelegate for LineCommentPicker {
             self.workspace.clone(),
             selected.path.clone(),
             selected.line,
+            &selected.text,
             !secondary,
             window,
             cx,

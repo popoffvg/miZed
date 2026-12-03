@@ -914,9 +914,19 @@ const COMMENT_REVISION_PREFIX: &str = "\n\nread on ";
 
 fn comment_revision(text: &str) -> Option<&str> {
     let (_, revision) = text.rsplit_once(COMMENT_REVISION_PREFIX)?;
-    let hash = revision.strip_suffix('^').unwrap_or(revision);
+    let hash = revision_commit(revision);
     (matches!(hash.len(), 40 | 64) && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then_some(revision)
+}
+
+/// The commit of a comment read on a past commit. A revision that ends in `^` names the
+/// old side of that commit's diff.
+fn comment_commit(text: &str) -> Option<&str> {
+    comment_revision(text).map(revision_commit)
+}
+
+fn revision_commit(revision: &str) -> &str {
+    revision.strip_suffix('^').unwrap_or(revision)
 }
 
 fn with_revision(text: &str, revision: Option<&str>) -> String {
