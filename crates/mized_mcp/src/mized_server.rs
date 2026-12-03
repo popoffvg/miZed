@@ -28,6 +28,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use workspace::{MultiWorkspace, Workspace};
 
+use crate::mcp_address::default_mcp_address_file;
+
 struct MizedMcpServer {
     _server: McpServer,
 }
@@ -137,16 +139,29 @@ async fn start_mcp_server(address_file: &Path, cx: &mut gpui::AsyncApp) -> Resul
 }
 
 fn set_terminal_mcp_address(address_file: &Path, cx: &mut App) {
-    let environment = [
-        ("MIZED".to_owned(), "1".to_owned()),
-        (
-            "MIZED_MCP_ADRESS".to_owned(),
-            address_file.to_string_lossy().into_owned(),
-        ),
-    ];
+    let default_address_file = default_mcp_address_file()
+        .inspect_err(|error| log::warn!("{error:#}"))
+        .ok();
+    let environment = terminal_mcp_environment(address_file, default_address_file.as_deref());
     cx.set_global(terminal::LocalTerminalEnvironment(
         environment.into_iter().collect(),
     ));
+}
+
+/// A terminal without `MIZED_MCP_ADRESS` reads the default address file, and a Herdr
+/// terminal without an address label belongs to the miZed that holds that file.
+fn terminal_mcp_environment(
+    address_file: &Path,
+    default_address_file: Option<&Path>,
+) -> Vec<(String, String)> {
+    let mut environment = vec![("MIZED".to_owned(), "1".to_owned())];
+    if Some(address_file) != default_address_file {
+        environment.push((
+            "MIZED_MCP_ADRESS".to_owned(),
+            address_file.to_string_lossy().into_owned(),
+        ));
+    }
+    environment
 }
 
 fn reserve_mcp_address() -> Result<McpAddressReservation> {
@@ -275,9 +290,7 @@ fn mcp_address_file() -> Result<PathBuf> {
     let address_file =
         match std::env::var_os("MIZED_MCP_ADDRESS_FILE").filter(|path| !path.is_empty()) {
             Some(address_file) => PathBuf::from(address_file),
-            None => std::env::home_dir()
-                .context("Could not find the home folder for the miZed MCP address")?
-                .join(".mized-mcp-address"),
+            None => default_mcp_address_file()?,
         };
     ensure!(
         address_file.is_absolute(),

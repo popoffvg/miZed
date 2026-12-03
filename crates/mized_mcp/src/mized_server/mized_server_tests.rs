@@ -86,6 +86,34 @@ fn address_file_can_reuse_a_stale_socket_path() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn terminals_of_the_default_address_get_no_address_variable() {
+    let default_address = Path::new("/home/user/.mized-mcp-address");
+
+    let environment = super::terminal_mcp_environment(default_address, Some(default_address));
+
+    assert_eq!(environment, vec![("MIZED".to_owned(), "1".to_owned())]);
+}
+
+#[test]
+fn terminals_of_a_temporary_address_get_the_address_variable() {
+    let default_address = Path::new("/home/user/.mized-mcp-address");
+    let temporary_address = Path::new("/tmp/mized-mcp-address-1/address");
+
+    let environment = super::terminal_mcp_environment(temporary_address, Some(default_address));
+
+    assert_eq!(
+        environment,
+        vec![
+            ("MIZED".to_owned(), "1".to_owned()),
+            (
+                "MIZED_MCP_ADRESS".to_owned(),
+                "/tmp/mized-mcp-address-1/address".to_owned()
+            ),
+        ]
+    );
+}
+
 fn reserve_test_address(path: &Path) -> anyhow::Result<Option<super::McpAddressReservation>> {
     super::reserve_address_file(path)
         .with_context(|| format!("Could not reserve test MCP address {}", path.display()))

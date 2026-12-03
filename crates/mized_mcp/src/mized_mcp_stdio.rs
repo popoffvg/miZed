@@ -1,4 +1,7 @@
 #[cfg(unix)]
+mod mcp_address;
+
+#[cfg(unix)]
 fn main() -> anyhow::Result<()> {
     unix::run_mcp_cli()
 }
@@ -74,9 +77,7 @@ mod unix {
         {
             return Ok(path.into());
         }
-        let home = std::env::home_dir()
-            .context("Could not select the miZed MCP address file: no home folder")?;
-        Ok(home.join(".mized-mcp-address"))
+        super::mcp_address::default_mcp_address_file()
     }
 
     fn parse_mcp_request(
