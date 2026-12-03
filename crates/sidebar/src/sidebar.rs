@@ -53,6 +53,7 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 use theme::{ActiveTheme, CLIENT_SIDE_DECORATION_ROUNDING};
 use ui::{
     AgentThreadStatus, CommonAnimationExt, ContextMenu, ContextMenuEntry, Divider, GradientFade,
@@ -839,6 +840,7 @@ pub struct Sidebar {
     _subscriptions: Vec<gpui::Subscription>,
     _draft_editor_observations: Vec<gpui::Subscription>,
     update_task: Option<Task<()>>,
+    _inactive_thread_refresh: Task<()>,
     /// For the thread import banners, if there is just one we show "Import
     /// Threads" but if we are showing both the external agents and other
     /// channels import banners then we change the text to disambiguate the
@@ -862,17 +864,38 @@ impl Sidebar {
 
         AgentThreadWorktreeLabelFlag::watch(cx);
 
-        let mut previous_default_width =
-            AgentSettings::get_global(cx).threads_sidebar.default_width;
+        let mut previous_settings = AgentSettings::get_global(cx).threads_sidebar;
         cx.observe_global::<SettingsStore>(move |this, cx| {
-            let width = AgentSettings::get_global(cx).threads_sidebar.default_width;
-            if previous_default_width != width {
-                previous_default_width = width;
+            let settings = AgentSettings::get_global(cx).threads_sidebar;
+            if previous_settings.default_width != settings.default_width {
                 this.set_width(None, cx);
                 this.serialize(cx);
             }
+            if previous_settings.inactive_after_minutes != settings.inactive_after_minutes {
+                cx.notify();
+            }
+            previous_settings = settings;
         })
         .detach();
+
+        let inactive_thread_refresh = cx.spawn(async move |sidebar, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+                if sidebar
+                    .update(cx, |_, cx| {
+                        let settings = AgentSettings::get_global(cx).threads_sidebar;
+                        if settings.inactive_after_minutes != 0 {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
 
         let filter_editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
@@ -990,6 +1013,7 @@ impl Sidebar {
             _subscriptions: Vec::new(),
             _draft_editor_observations: Vec::new(),
             update_task: None,
+            _inactive_thread_refresh: inactive_thread_refresh,
             import_banners_use_verbose_labels: None,
             cross_channel_import_channels: Vec::new(),
         }
@@ -5826,6 +5850,16 @@ impl Sidebar {
         metadata.interacted_at.unwrap_or(metadata.updated_at)
     }
 
+    fn thread_is_inactive(
+        last_accessed: DateTime<Utc>,
+        now: DateTime<Utc>,
+        inactive_after_minutes: u32,
+    ) -> bool {
+        inactive_after_minutes != 0
+            && now.signed_duration_since(last_accessed).num_minutes()
+                >= i64::from(inactive_after_minutes)
+    }
+
     fn push_entries_by_display_time(
         entries: &mut Vec<ListEntry>,
         terminals: Vec<TerminalEntry>,
@@ -6259,6 +6293,16 @@ impl Sidebar {
         let is_selected = is_active;
         let is_draft = thread.draft.is_some();
         let is_empty_draft = thread.draft == Some(DraftKind::Empty);
+        let display_time = Self::thread_display_time(&thread.metadata);
+        let settings = AgentSettings::get_global(cx).threads_sidebar;
+        let last_accessed = self
+            .thread_last_accessed
+            .get(&thread.metadata.thread_id)
+            .map_or(display_time, |accessed| display_time.max(*accessed));
+        let is_inactive = !is_active
+            && !is_draft
+            && thread.status == AgentThreadStatus::Completed
+            && Self::thread_is_inactive(last_accessed, Utc::now(), settings.inactive_after_minutes);
         let can_request_stop = matches!(
             thread.status,
             AgentThreadStatus::Running
@@ -6283,7 +6327,7 @@ impl Sidebar {
         let timestamp: SharedString = if is_empty_draft {
             SharedString::default()
         } else {
-            format_history_entry_timestamp(Self::thread_display_time(&thread.metadata)).into()
+            format_history_entry_timestamp(display_time).into()
         };
 
         let is_remote = thread.workspace.is_remote(cx);
@@ -6293,7 +6337,7 @@ impl Sidebar {
             cx.flag_value::<AgentThreadWorktreeLabelFlag>(),
         );
 
-        let (icon, icon_svg) = if is_draft {
+        let (icon, icon_svg) = if is_draft || is_inactive {
             (IconName::Circle, None)
         } else {
             (thread.icon, thread.icon_from_external_svg.clone())
@@ -6319,7 +6363,7 @@ impl Sidebar {
             .timestamp(timestamp)
             .highlight_positions(thread.highlight_positions.to_vec())
             .title_generating(title_generating)
-            .notified(has_notification)
+            .notified(has_notification && !is_inactive)
             .when(thread.diff_stats.lines_added > 0, |this| {
                 this.added(thread.diff_stats.lines_added as usize)
             })
@@ -6636,10 +6680,22 @@ impl Sidebar {
         let status = TerminalThreadMetadataStore::global(cx)
             .read(cx)
             .herdr_thread_status(terminal.metadata.terminal_id);
+        let settings = AgentSettings::get_global(cx).threads_sidebar;
+        let last_accessed = self
+            .terminal_last_accessed
+            .get(&terminal.metadata.terminal_id)
+            .copied()
+            .unwrap_or(terminal.metadata.created_at);
+        let is_inactive = !is_active
+            && Self::thread_is_inactive(last_accessed, Utc::now(), settings.inactive_after_minutes);
         let (icon, icon_color, row_status) = match status {
             Some(HerdrThreadStatus::Done) => (
                 IconName::Circle,
-                Color::Success,
+                if is_inactive {
+                    Color::Muted
+                } else {
+                    Color::Success
+                },
                 AgentThreadStatus::Completed,
             ),
             Some(HerdrThreadStatus::NeedsAttention) => (
@@ -6657,7 +6713,11 @@ impl Sidebar {
                 (IconName::Clock, Color::Info, AgentThreadStatus::Completed)
             }
             None => (
-                IconName::Terminal,
+                if is_inactive {
+                    IconName::Circle
+                } else {
+                    IconName::Terminal
+                },
                 Color::Muted,
                 AgentThreadStatus::Completed,
             ),
@@ -6667,13 +6727,14 @@ impl Sidebar {
             .icon(icon)
             .icon_color(icon_color)
             .status(row_status)
-            .when_some(icon_char.filter(|_| status.is_none()), |this, icon_char| {
-                this.icon_char(icon_char)
-            })
+            .when_some(
+                icon_char.filter(|_| status.is_none() && !is_inactive),
+                |this, icon_char| this.icon_char(icon_char),
+            )
             .is_remote(is_remote)
             .worktrees(worktrees)
             .timestamp(timestamp)
-            .notified(terminal.has_notification && status.is_none())
+            .notified(terminal.has_notification && status.is_none() && !is_inactive)
             .highlight_positions(highlight_positions)
             .selected(is_active)
             .focused(is_focused)

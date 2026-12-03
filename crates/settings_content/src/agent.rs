@@ -41,6 +41,8 @@ pub enum SidebarDockPosition {
 pub struct ThreadsSidebarSettingsContent {
     /// Shows local Herdr Desktop terminals in the Threads Sidebar.
     pub herdr_sessions: Option<bool>,
+    /// Minutes of inactivity before a thread shows a gray circle. Set to 0 to disable.
+    pub inactive_after_minutes: Option<u32>,
     /// Whether opening a folder in an existing window automatically opens the
     /// Threads Sidebar. Applies when `default_open_behavior` or
     /// `cli_default_open_behavior` is set to `existing_window`.

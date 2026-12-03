@@ -1198,6 +1198,8 @@
     // Settings for the sidebar holding the agent panel and the list of agent threads.
     "threads_sidebar": {
       "herdr_sessions": false,
+      // Minutes of inactivity before a thread shows a gray circle. Set to 0 to disable.
+      "inactive_after_minutes": 120,
       // Where to position the Threads Sidebar. Can be 'left' or 'right'.
       "position": "left",
       // Default width of the Threads Sidebar.

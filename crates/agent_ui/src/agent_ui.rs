@@ -1094,6 +1094,7 @@ mod tests {
             max_idle_retained_threads: 5,
             threads_sidebar: agent_settings::ThreadsSidebarSettings {
                 herdr_sessions: false,
+                inactive_after_minutes: 120,
                 auto_open: true,
                 default_width: px(300.),
                 position: settings::SidebarDockPosition::Left,

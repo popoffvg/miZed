@@ -36,6 +36,26 @@ use workspace::{
     item::test::TestItem,
 };
 
+#[test]
+fn test_thread_inactivity_timeout() {
+    let last_accessed = DateTime::UNIX_EPOCH;
+    let before_timeout = last_accessed + chrono::TimeDelta::seconds(119 * 60 + 59);
+    let at_timeout = last_accessed + chrono::TimeDelta::minutes(120);
+
+    assert!(!Sidebar::thread_is_inactive(
+        last_accessed,
+        before_timeout,
+        120
+    ));
+    assert!(Sidebar::thread_is_inactive(last_accessed, at_timeout, 120));
+    assert!(Sidebar::thread_is_inactive(
+        last_accessed,
+        before_timeout,
+        30
+    ));
+    assert!(!Sidebar::thread_is_inactive(last_accessed, at_timeout, 0));
+}
+
 fn use_unique_metadata_databases(cx: &mut TestAppContext) {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

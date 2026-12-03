@@ -257,6 +257,7 @@ pub struct AgentSettings {
 #[derive(Clone, Copy, Debug)]
 pub struct ThreadsSidebarSettings {
     pub herdr_sessions: bool,
+    pub inactive_after_minutes: u32,
     pub auto_open: bool,
     pub position: SidebarDockPosition,
     pub default_width: Pixels,
@@ -780,6 +781,7 @@ impl Settings for AgentSettings {
             max_idle_retained_threads: agent.max_idle_retained_threads.unwrap(),
             threads_sidebar: ThreadsSidebarSettings {
                 herdr_sessions: threads_sidebar.herdr_sessions.unwrap_or(false),
+                inactive_after_minutes: threads_sidebar.inactive_after_minutes.unwrap(),
                 auto_open: threads_sidebar.auto_open.unwrap(),
                 position: threads_sidebar.position.unwrap(),
                 // Clamped once here so that every reader gets a width the sidebar can
