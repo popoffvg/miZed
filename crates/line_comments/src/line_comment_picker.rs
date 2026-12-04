@@ -15,8 +15,8 @@ use util::ResultExt as _;
 use workspace::{Workspace, notifications::NotifyTaskExt as _};
 
 use crate::{
-    CommentStoreName, LineComment, ListLineComments, WorkspaceCommentOptions, comment_label,
-    comment_commit, comment_store_selection,
+    CommentStoreName, LineComment, ListLineComments, WorkspaceCommentOptions, comment_commit,
+    comment_label, comment_store_selection,
 };
 
 pub(crate) fn list_line_comments(

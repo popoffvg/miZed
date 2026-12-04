@@ -8,7 +8,8 @@ use ui::{HighlightedLabel, ListItem, ListItemSpacing, prelude::*};
 use workspace::Workspace;
 
 use crate::{
-    CommentStoreName, SelectLineCommentStore, WorkspaceCommentOptions, comment_store_selection,
+    CommentStoreName, SelectLineCommentStore, WorkspaceCommentOptions,
+    connected_comment_store_selection,
 };
 
 pub(crate) fn select_line_comment_store(
@@ -17,18 +18,9 @@ pub(crate) fn select_line_comment_store(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let project = workspace.project();
-    if !project.read(cx).is_local() {
-        return;
-    }
-    let Some(workspace_id) = workspace.database_id() else {
+    let Some(selection) = connected_comment_store_selection(workspace, cx) else {
         return;
     };
-    let Some(selection) = comment_store_selection(project, cx) else {
-        return;
-    };
-    let fs = project.read(cx).fs().clone();
-    selection.update(cx, |options, cx| options.connect(workspace_id, fs, cx));
     open_comment_store_picker(
         workspace,
         CommentStorePickerMode::Write,

@@ -22,7 +22,7 @@ use util::path;
 use workspace::MultiWorkspace;
 
 use crate::{
-    Author, CommentStoreName, FoldLineComment, LineComment, ListLineComments, OpenLineComment,
+    Author, ClearLineCommentStore, CommentStoreName, FoldLineComment, LineComment, ListLineComments, OpenLineComment,
     SelectLineCommentStore, UnfoldLineComment,
     comment_store::{CommentStatus, STORE_VERSION},
     comment_store_path::line_comment_store_path,
@@ -873,4 +873,31 @@ async fn test_file_outside_the_workspace_folders_uses_the_workspace_store(cx: &m
         editor_content_with_blocks(&editor, &mut cx),
         "one\n§ tighten\ntwo\nthree\nfour"
     );
+}
+
+#[gpui::test]
+async fn test_confirmed_clear_removes_every_comment_of_the_store(cx: &mut TestAppContext) {
+    let (fs, _editor, store_path, mut cx) =
+        open_file(FILE, Some(json!([{ "line": 1, "text": "review" }])), cx).await;
+
+    cx.dispatch_action(ClearLineCommentStore);
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Clear");
+    cx.run_until_parked();
+
+    assert_eq!(stored_comments(&fs, &store_path).await["files"], json!({}));
+}
+
+#[gpui::test]
+async fn test_cancelled_clear_keeps_the_comments(cx: &mut TestAppContext) {
+    let (fs, _editor, store_path, mut cx) =
+        open_file(FILE, Some(json!([{ "line": 1, "text": "review" }])), cx).await;
+    let original = stored_comments(&fs, &store_path).await;
+
+    cx.dispatch_action(ClearLineCommentStore);
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+
+    assert_eq!(stored_comments(&fs, &store_path).await, original);
 }

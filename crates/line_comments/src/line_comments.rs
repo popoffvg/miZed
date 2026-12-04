@@ -55,6 +55,8 @@ actions!(
         ListLineComments,
         /// Selects the store for new line comments.
         SelectLineCommentStore,
+        /// Asks for confirmation, then removes every comment from the store for new line comments.
+        ClearLineCommentStore,
     ]
 );
 
@@ -65,6 +67,7 @@ pub fn init(cx: &mut App) {
         });
         workspace.register_action(line_comment_picker::list_line_comments);
         workspace.register_action(comment_store_picker::select_line_comment_store);
+        workspace.register_action(clear_line_comment_store);
         workspace.register_action(line_comment_panel::toggle_line_comments_panel);
         let project_id = workspace.project().entity_id();
         let workspace_id = cx.entity_id();
@@ -367,6 +370,22 @@ fn comment_store_selection(
         .map(|stores| stores.selection.clone())
 }
 
+/// The comment store options of a local workspace, with its stores open.
+pub(crate) fn connected_comment_store_selection(
+    workspace: &Workspace,
+    cx: &mut App,
+) -> Option<Entity<WorkspaceCommentOptions>> {
+    let project = workspace.project();
+    if !project.read(cx).is_local() {
+        return None;
+    }
+    let workspace_id = workspace.database_id()?;
+    let selection = comment_store_selection(project, cx)?;
+    let fs = project.read(cx).fs().clone();
+    selection.update(cx, |options, cx| options.connect(workspace_id, fs, cx));
+    Some(selection)
+}
+
 fn editor_comment_store(editor: &Editor, cx: &App) -> Option<Entity<CommentStore>> {
     let options = editor.addon::<LineCommentAddon>()?.comment_options(cx)?;
     options.comment_store(options.write_store_name()).cloned()
@@ -572,6 +591,40 @@ fn prompt_diff_comment(
     };
     let task = editor.update(cx, |editor, cx| {
         prompt_line_comment(editor, anchor, target, window, cx)
+    });
+    task.detach_and_notify_err(cx.weak_entity(), window, cx);
+}
+
+fn clear_line_comment_store(
+    workspace: &mut Workspace,
+    _: &ClearLineCommentStore,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(selection) = connected_comment_store_selection(workspace, cx) else {
+        return;
+    };
+    let options = selection.read(cx);
+    let store_name = options.write_store_name().clone();
+    let Some(store) = options.comment_store(&store_name).cloned() else {
+        return;
+    };
+    let comment_count = store.read(cx).all_comments().count();
+    let answer = window.prompt(
+        gpui::PromptLevel::Warning,
+        &format!("Clear {comment_count} line comments from the store {store_name}?"),
+        Some("You cannot undo this."),
+        &["Clear", "Cancel"],
+        cx,
+    );
+    let task = cx.spawn(async move |_, cx| {
+        if answer.await? != 0 {
+            return Ok(());
+        }
+        store
+            .update(cx, |store, cx| store.clear_comments(None, cx))
+            .await
+            .map(drop)
     });
     task.detach_and_notify_err(cx.weak_entity(), window, cx);
 }
