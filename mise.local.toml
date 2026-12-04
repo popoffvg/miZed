@@ -2,3 +2,15 @@
 CARGO_PROFILE_DEV_DEBUG = "0"
 CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG = "0"
 CARGO_INCREMENTAL = "0"
+# libghostty-vt-sys builds Ghostty with Zig 0.15.2, which links only against the macOS 15 SDK.
+_.path = ["~/.claude/scripts/zig-macos15-sdk"]
+
+RUSTC_WRAPPER = "sccache"
+SCCACHE_BUCKET = "sccache"
+SCCACHE_S3_KEY_PREFIX = "mized"
+SCCACHE_REGION = "auto"
+# A missing or failing R2 store falls back to a local compile instead of a failed build.
+SCCACHE_IGNORE_SERVER_IO_ERROR = "1"
+SCCACHE_ENDPOINT = "{{ exec(command='security find-generic-password -s SCCACHE_R2_ENDPOINT -w 2>/dev/null || true') }}"
+AWS_ACCESS_KEY_ID = "{{ exec(command='security find-generic-password -s SCCACHE_R2_ACCESS_KEY_ID -w 2>/dev/null || true') }}"
+AWS_SECRET_ACCESS_KEY = "{{ exec(command='security find-generic-password -s SCCACHE_R2_SECRET_ACCESS_KEY -w 2>/dev/null || true') }}"
