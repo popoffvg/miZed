@@ -4,6 +4,7 @@
 //! only the image placements and no text cells.
 #![cfg(target_os = "macos")]
 
+mod browser_program;
 #[cfg(test)]
 mod browser_terminal_tests;
 mod terminal_input;
@@ -11,6 +12,7 @@ mod terminal_input;
 use std::{
     cell::RefCell,
     io::{Read as _, Write},
+    path::Path,
     rc::Rc,
     sync::Arc,
 };
@@ -36,8 +38,13 @@ use serde::Deserialize;
 use smallvec::SmallVec;
 use ui::prelude::*;
 use util::ResultExt as _;
-use workspace::{Workspace, item::Item, item::ItemEvent};
+use workspace::{
+    Toast, Workspace,
+    item::{Item, ItemEvent},
+    notifications::NotificationId,
+};
 
+use browser_program::{MANAGED_VERSION, PROGRAM, install_managed_program, installed_program};
 use terminal_input::{MouseInput, encode_key, encode_mouse, scroll_events};
 
 /// Opens terminal-browser in a tab.
@@ -53,22 +60,63 @@ pub struct Open {
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(|workspace, action: &Open, window, cx| {
-            match BrowserTerminal::new(action.url.as_deref(), cx) {
-                Ok(browser_terminal) => workspace.add_item_to_active_pane(
-                    Box::new(browser_terminal),
-                    None,
-                    true,
-                    window,
-                    cx,
-                ),
-                Err(error) => workspace.show_error(error, cx),
+            match installed_program() {
+                Some(program) => {
+                    open_browser_terminal(workspace, &program, action.url.as_deref(), window, cx)
+                }
+                None => download_and_open(workspace, action.url.clone(), window, cx),
             }
         });
     })
     .detach();
 }
 
-const PROGRAM: &str = "terminal-browser";
+struct BrowserProgramDownload;
+
+fn download_and_open(
+    workspace: &mut Workspace,
+    url: Option<String>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let toast_id = NotificationId::unique::<BrowserProgramDownload>();
+    workspace.show_toast(
+        Toast::new(
+            toast_id.clone(),
+            format!("Downloading {PROGRAM} {MANAGED_VERSION}…"),
+        ),
+        cx,
+    );
+    let install = install_managed_program(cx);
+    cx.spawn_in(window, async move |workspace, cx| {
+        let installed = install.await;
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.dismiss_toast(&toast_id, cx);
+            match installed {
+                Ok(program) => {
+                    open_browser_terminal(workspace, &program, url.as_deref(), window, cx)
+                }
+                Err(error) => workspace.show_error(error, cx),
+            }
+        })
+    })
+    .detach_and_log_err(cx);
+}
+
+fn open_browser_terminal(
+    workspace: &mut Workspace,
+    program: &Path,
+    url: Option<&str>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    match BrowserTerminal::new(program, url, cx) {
+        Ok(browser_terminal) => {
+            workspace.add_item_to_active_pane(Box::new(browser_terminal), None, true, window, cx)
+        }
+        Err(error) => workspace.show_error(error, cx),
+    }
+}
 
 /// The size of one terminal cell, in logical pixels. terminal-browser fills the
 /// grid with an image, so the cell size only sets the image resolution.
@@ -118,15 +166,15 @@ pub struct BrowserTerminal {
 }
 
 impl BrowserTerminal {
-    fn new(url: Option<&str>, cx: &mut App) -> Result<Entity<Self>> {
+    fn new(program: &Path, url: Option<&str>, cx: &mut App) -> Result<Entity<Self>> {
         let grid = Grid::fit(size(px(800.), px(480.)), 1.);
         let pty_pair = native_pty_system()
             .openpty(grid.pty_size())
             .context("open browser terminal pty")?;
         let child = pty_pair
             .slave
-            .spawn_command(browser_command(url))
-            .with_context(|| format!("start {PROGRAM}"))?;
+            .spawn_command(browser_command(program, url))
+            .with_context(|| format!("start {}", program.display()))?;
         let mut pty_output = pty_pair
             .master
             .try_clone_reader()
@@ -438,13 +486,14 @@ impl Item for BrowserTerminal {
     }
 }
 
-fn browser_command(url: Option<&str>) -> CommandBuilder {
-    let mut command = CommandBuilder::new(PROGRAM);
+fn browser_command(program: &Path, url: Option<&str>) -> CommandBuilder {
+    let mut command = CommandBuilder::new(program);
     if let Some(url) = url {
         command.args(["open", url]);
     }
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
+    command.env("TERMINAL_BROWSER_NO_TELEMETRY", "1");
     for variable in TERMINAL_DETECTION_VARIABLES {
         command.env_remove(variable);
     }

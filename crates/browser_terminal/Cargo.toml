@@ -27,5 +27,8 @@ util.workspace = true
 workspace.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+github_releases.workspace = true
 libghostty-vt.workspace = true
+paths.workspace = true
 portable-pty.workspace = true
+which.workspace = true
