@@ -24,7 +24,6 @@ members = [
     "crates/bench_metrics",
     "crates/benchmarks",
     "crates/breadcrumbs",
-    "crates/browser_terminal",
     "crates/buffer_diff",
     "crates/call",
     "crates/call_hierarchy",
@@ -310,7 +309,6 @@ auto_update_ui = { path = "crates/auto_update_ui" }
 aws_http_client = { path = "crates/aws_http_client" }
 bedrock = { path = "crates/bedrock" }
 breadcrumbs = { path = "crates/breadcrumbs" }
-browser_terminal = { path = "crates/browser_terminal" }
 buffer_diff = { path = "crates/buffer_diff" }
 call = { path = "crates/call" }
 call_hierarchy = { path = "crates/call_hierarchy" }
@@ -697,7 +695,6 @@ jsonwebtoken = { version = "10.0", default-features = false }
 jupyter-protocol = "2.0.3"
 jupyter-websocket-client = "3.0.0"
 libc = "0.2"
-libghostty-vt = "0.2.2"
 libsqlite3-sys = { version = "0.30.1", features = ["bundled"] }
 libwebrtc = "0.3.26"
 linkify = "0.10.0"
@@ -857,7 +854,6 @@ pet-reporter = { git = "https://github.com/zed-industries/python-environment-too
 pet-virtualenv = { git = "https://github.com/zed-industries/python-environment-tools.git", rev = "5aad7164bfc2a58977b103c8ef8fdd7302ed2e9f" }
 piper = "0.2"
 plist = "1.3"
-portable-pty = "0.9"
 postage = { version = "0.5", default-features = false }
 pretty_assertions = { version = "1.3.0", features = ["unstable"] }
 proc-macro2 = "1.0.93"

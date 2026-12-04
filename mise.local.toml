@@ -2,9 +2,6 @@
 CARGO_PROFILE_DEV_DEBUG = "0"
 CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG = "0"
 CARGO_INCREMENTAL = "0"
-# libghostty-vt-sys builds Ghostty with Zig 0.15.2, which links only against the macOS 15 SDK.
-_.path = ["~/.claude/scripts/zig-macos15-sdk"]
-
 RUSTC_WRAPPER = "sccache"
 SCCACHE_BUCKET = "sccache"
 SCCACHE_S3_KEY_PREFIX = "mized"
