@@ -26,6 +26,9 @@ pub(super) struct ReadComment;
 pub(super) struct ListComments;
 
 #[derive(Clone)]
+pub(super) struct DeleteComment;
+
+#[derive(Clone)]
 pub(super) struct ClearComments;
 
 #[derive(Deserialize, JsonSchema)]
@@ -93,6 +96,15 @@ pub(super) struct ListCommentsInput {
     store: CommentStoreTarget,
     /// Optional absolute file path to filter the list.
     path: Option<String>,
+}
+
+/// Delete the newest line comment that starts on a line in a named miZed workspace store.
+#[derive(Deserialize, JsonSchema)]
+pub(super) struct DeleteCommentInput {
+    #[serde(flatten)]
+    store: CommentStoreTarget,
+    #[serde(flatten)]
+    location: CommentLocation,
 }
 
 /// Delete open and done comments in a named miZed workspace store.
@@ -252,6 +264,39 @@ impl McpServerTool for ListComments {
                 .collect::<Result<Vec<_>>>()
         })?;
         mcp_response(CommentList { comments })
+    }
+}
+
+impl McpServerTool for DeleteComment {
+    type Input = DeleteCommentInput;
+    type Output = CommentResult;
+    const NAME: &'static str = "delete_comment";
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            destructive_hint: Some(true),
+            ..comment_annotations(false)
+        }
+    }
+
+    async fn run(
+        &self,
+        input: Self::Input,
+        cx: &mut AsyncApp,
+    ) -> Result<ToolResponse<Self::Output>> {
+        input.location.validate()?;
+        let CommentLocation { path, line } = input.location;
+        let store = open_comment_store(input.store, cx).await?;
+        let (deleted, save) = store.update(cx, |store, cx| {
+            let deleted = store
+                .latest_comment(&path, line)
+                .cloned()
+                .with_context(|| format!("No line comment starts at {path}:{line}"))?;
+            anyhow::Ok((deleted, store.remove(&path, line, cx)))
+        })?;
+        save.await
+            .with_context(|| format!("Delete the line comment at {path}:{line}"))?;
+        mcp_response(comment_result(&path, Some(&deleted))?)
     }
 }
 

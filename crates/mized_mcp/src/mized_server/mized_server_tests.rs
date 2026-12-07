@@ -11,7 +11,9 @@ use workspace::{MultiWorkspace, pane::CloseActiveItem};
 use zed_actions::assistant::FocusAgent;
 
 use super::{
-    comment_tools::{AddComment, ClearComments, EditComment, ListComments, ReadComment},
+    comment_tools::{
+        AddComment, ClearComments, DeleteComment, EditComment, ListComments, ReadComment,
+    },
     file_handoff::OpenMultibuffer,
     workspace_switch::{
         ListBranches, ListRepositories, ListWorkspaces, SwitchBranch, SwitchRepository,
@@ -183,6 +185,48 @@ async fn test_mcp_edits_comment_text_and_done_state(cx: &mut TestAppContext) {
     let follow_up = call(AddComment, input, &mut async_cx).await;
     assert_eq!(follow_up["comment"]["text"], "Follow up");
     assert_eq!(call(ReadComment, location, &mut async_cx).await, follow_up);
+}
+
+#[gpui::test]
+async fn test_mcp_deletes_the_newest_comment_on_a_line(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project", json!({ "file.txt": "first\nsecond\n" }))
+        .await;
+    let project = Project::test(fs, [Path::new("/project")], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    window
+        .update(cx, |root, _, cx| root.set_random_database_id(cx))
+        .unwrap();
+    let mut async_cx = cx.to_async();
+    let location = json!({ "path": "/project/file.txt", "line": 1, "store": "review" });
+    let mut added = Vec::new();
+    for text in ["First", "Follow up"] {
+        let mut input = location.clone();
+        input["text"] = json!(text);
+        added.push(call(AddComment, input, &mut async_cx).await);
+    }
+
+    assert_eq!(
+        call(DeleteComment, location.clone(), &mut async_cx).await,
+        added[1]
+    );
+    assert_eq!(
+        call(ReadComment, location.clone(), &mut async_cx).await,
+        added[0]
+    );
+    assert_eq!(
+        call(DeleteComment, location.clone(), &mut async_cx).await,
+        added[0]
+    );
+    assert_eq!(
+        call(ReadComment, location.clone(), &mut async_cx).await,
+        json!({ "path": "/project/file.txt", "comment": null })
+    );
+    let missing = DeleteComment
+        .run(serde_json::from_value(location).unwrap(), &mut async_cx)
+        .await;
+    assert!(missing.is_err());
 }
 
 #[gpui::test]

@@ -120,6 +120,7 @@ async fn start_mcp_server(address_file: &Path, cx: &mut gpui::AsyncApp) -> Resul
     server.add_tool(comment_tools::EditComment);
     server.add_tool(comment_tools::ReadComment);
     server.add_tool(comment_tools::ListComments);
+    server.add_tool(comment_tools::DeleteComment);
     server.add_tool(comment_tools::ClearComments);
     server.add_tool(file_handoff::OpenFile);
     server.add_tool(file_handoff::OpenMultibuffer);

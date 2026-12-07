@@ -148,6 +148,7 @@ After miZed restarts, the bridge connects again on the next request. If miZed in
 
 - `add_comment`, `read_comment`, and `list_comments` use named stores per workspace. Pass `store` to select a named store. The default is `default`.
 - `edit_comment` updates an existing comment in the selected store. Pass its absolute `path` and first `line`. If several comments start there, the tool edits the newest one. Pass `text`, `done`, or both. Set `done` to `true` to mark it done or `false` to reopen it.
+- `delete_comment` deletes one comment from the selected store and returns it. Pass its absolute `path` and first `line`. If several comments start there, the tool deletes the newest one. It fails if no comment starts there.
 - `clear_comments` deletes open and done comments from the selected store and returns the count. Pass an absolute `path` to clear one file. Omit `path` to clear the entire store.
 - `open_file` opens an existing local file by absolute path. Set `wait_for_close` to wait for the tab to close.
 - `open_multibuffer` opens excerpts from local files in one editor tab. Give each excerpt an absolute path and an inclusive line range. The tool groups excerpts from each file at that file's first position in the request. Set `wait_for_close` to wait for the tab to close.
