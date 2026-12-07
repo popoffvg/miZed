@@ -85,7 +85,8 @@ pub struct LineComment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_line: Option<u32>,
     pub text: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Always written, so readers can match open comments with `done == false`.
+    #[serde(default)]
     pub done: bool,
     #[serde(default)]
     pub orphaned: bool,

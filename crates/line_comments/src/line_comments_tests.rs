@@ -641,7 +641,7 @@ async fn test_prompt_writes_changes_and_deletes_a_comment(cx: &mut TestAppContex
     assert_eq!(
         stored_comments(&fs, &store_path).await,
         json!({ "version": STORE_VERSION, "last_sequence": 1, "files": { FILE: [
-            { "line": 2, "sequence": 1, "end_line": 3, "text": "rename\nwith reason", "orphaned": false, "author": "human" },
+            { "line": 2, "sequence": 1, "end_line": 3, "text": "rename\nwith reason", "done": false, "orphaned": false, "author": "human" },
         ] } })
     );
     assert_eq!(
@@ -866,7 +866,7 @@ async fn test_file_outside_the_workspace_folders_uses_the_workspace_store(cx: &m
     assert_eq!(
         stored_comments(&fs, &store_path).await,
         json!({ "version": STORE_VERSION, "last_sequence": 1, "files": { LOOSE_FILE: [
-            { "line": 1, "sequence": 1, "text": "tighten", "orphaned": false, "author": "human" },
+            { "line": 1, "sequence": 1, "text": "tighten", "done": false, "orphaned": false, "author": "human" },
         ] } })
     );
     assert_eq!(

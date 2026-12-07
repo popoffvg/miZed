@@ -168,7 +168,7 @@ async fn test_mcp_edits_comment_text_and_done_state(cx: &mut TestAppContext) {
 
     let mut input = location.clone();
     input["done"] = json!(false);
-    expected["comment"].as_object_mut().unwrap().remove("done");
+    expected["comment"]["done"] = json!(false);
     assert_eq!(call(EditComment, input, &mut async_cx).await, expected);
     assert_eq!(
         call(ReadComment, location.clone(), &mut async_cx).await,
@@ -185,6 +185,56 @@ async fn test_mcp_edits_comment_text_and_done_state(cx: &mut TestAppContext) {
     let follow_up = call(AddComment, input, &mut async_cx).await;
     assert_eq!(follow_up["comment"]["text"], "Follow up");
     assert_eq!(call(ReadComment, location, &mut async_cx).await, follow_up);
+}
+
+#[gpui::test]
+async fn test_mcp_lists_open_and_done_comments(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project", json!({ "file.txt": "first\nsecond\n" }))
+        .await;
+    let project = Project::test(fs, [Path::new("/project")], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    window
+        .update(cx, |root, _, cx| root.set_random_database_id(cx))
+        .unwrap();
+    let mut async_cx = cx.to_async();
+    for (line, text) in [(1, "Open"), (2, "Done")] {
+        call(
+            AddComment,
+            json!({ "path": "/project/file.txt", "line": line, "text": text }),
+            &mut async_cx,
+        )
+        .await;
+    }
+    call(
+        EditComment,
+        json!({ "path": "/project/file.txt", "line": 2, "done": true }),
+        &mut async_cx,
+    )
+    .await;
+
+    let all = call(ListComments, json!({}), &mut async_cx).await;
+    let mut done_values = all["comments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| (result["comment"]["text"].to_string(), result["comment"]["done"].clone()))
+        .collect::<Vec<_>>();
+    done_values.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        done_values,
+        vec![
+            ("\"Done\"".to_owned(), json!(true)),
+            ("\"Open\"".to_owned(), json!(false)),
+        ]
+    );
+    for (done, text) in [(false, "Open"), (true, "Done")] {
+        let listed = call(ListComments, json!({ "done": done }), &mut async_cx).await;
+        let comments = listed["comments"].as_array().unwrap();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0]["comment"]["text"], text);
+    }
 }
 
 #[gpui::test]

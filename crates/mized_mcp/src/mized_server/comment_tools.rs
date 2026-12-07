@@ -96,6 +96,8 @@ pub(super) struct ListCommentsInput {
     store: CommentStoreTarget,
     /// Optional absolute file path to filter the list.
     path: Option<String>,
+    /// Set false to list only open comments, or true to list only done comments. Omit to list both.
+    done: Option<bool>,
 }
 
 /// Delete the newest line comment that starts on a line in a named miZed workspace store.
@@ -260,6 +262,7 @@ impl McpServerTool for ListComments {
                 .read(cx)
                 .all_comments()
                 .filter(|(path, _)| input.path.as_deref().is_none_or(|filter| *path == filter))
+                .filter(|(_, comment)| input.done.is_none_or(|done| comment.done == done))
                 .map(|(path, comment)| comment_result(path, Some(comment)))
                 .collect::<Result<Vec<_>>>()
         })?;

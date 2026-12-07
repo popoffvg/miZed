@@ -146,7 +146,7 @@ In a new miZed terminal, run `mized-mcp list` to check the connection. Outside m
 
 After miZed restarts, the bridge connects again on the next request. If miZed interrupts a comment write, check the comment store before you retry.
 
-- `add_comment`, `read_comment`, and `list_comments` use named stores per workspace. Pass `store` to select a named store. The default is `default`.
+- `add_comment`, `read_comment`, and `list_comments` use named stores per workspace. Pass `store` to select a named store. The default is `default`. Each comment has `done`: `false` when open and `true` when done. Pass `done` to `list_comments` to list only open or only done comments.
 - `edit_comment` updates an existing comment in the selected store. Pass its absolute `path` and first `line`. If several comments start there, the tool edits the newest one. Pass `text`, `done`, or both. Set `done` to `true` to mark it done or `false` to reopen it.
 - `delete_comment` deletes one comment from the selected store and returns it. Pass its absolute `path` and first `line`. If several comments start there, the tool deletes the newest one. It fails if no comment starts there.
 - `clear_comments` deletes open and done comments from the selected store and returns the count. Pass an absolute `path` to clear one file. Omit `path` to clear the entire store.
