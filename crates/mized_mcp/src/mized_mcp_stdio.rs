@@ -36,7 +36,8 @@ mod unix {
 
     const USAGE: &str = "Usage: mized-mcp [ADDRESS_FILE] [list | call TOOL [JSON | -]]\n\
         Pass - to read the tool arguments from stdin.\n\
-        Set MIZED_MCP_ADRESS to select an address file.\n\
+        In a Herdr terminal, the zed.mcp_address label selects the address file.\n\
+        Otherwise set MIZED_MCP_ADRESS to select an address file.\n\
         Omit the command to start the MCP stdio bridge.";
 
     pub(super) fn run_mcp_cli() -> Result<()> {
@@ -53,18 +54,24 @@ mod unix {
             writeln!(io::stdout().lock(), "{USAGE}")?;
             return Ok(());
         }
-        let address_file = select_mcp_address_file(explicit_address)?;
         let request = parse_mcp_request(command, arguments)?;
         match request {
             Some((method, parameters)) => {
+                let address_file = select_mcp_address_file(explicit_address)?;
                 let socket = connect_mcp_socket(&address_file)?;
                 run_mcp_request(socket, method, parameters)
             }
-            None => bridge_mcp_stdio(move || connect_mcp_socket(&address_file)),
+            // Select the address for each request: another miZed can attach to this Herdr terminal and relabel it.
+            None => bridge_mcp_stdio(move || {
+                connect_mcp_socket(&select_mcp_address_file(explicit_address.clone())?)
+            }),
         }
     }
 
     fn select_mcp_address_file(explicit_address: Option<PathBuf>) -> Result<PathBuf> {
+        if let Some(path) = herdr_terminal_address() {
+            return Ok(path);
+        }
         let terminal_address = std::env::var_os("MIZED_MCP_ADRESS").filter(|path| !path.is_empty());
         if let Some(path) = terminal_address {
             return Ok(path.into());
@@ -78,6 +85,32 @@ mod unix {
             return Ok(path.into());
         }
         super::mcp_address::default_mcp_address_file()
+    }
+
+    /// Reads the address file of the miZed that last attached to this Herdr terminal.
+    fn herdr_terminal_address() -> Option<PathBuf> {
+        let terminal = std::env::var("HC_TERMINAL_ID")
+            .ok()
+            .filter(|id| !id.is_empty())?;
+        let output = std::process::Command::new("hc")
+            .args(["get", &terminal, "--json"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())?;
+        parse_herdr_address_label(&output.stdout)
+    }
+
+    fn parse_herdr_address_label(metadata: &[u8]) -> Option<PathBuf> {
+        let metadata: Value = serde_json::from_slice(metadata).ok()?;
+        let labels = metadata
+            .get("labels")
+            .or_else(|| metadata.get("terminal")?.get("labels"))?;
+        labels["zed.mcp_address"]
+            .as_str()
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
     }
 
     fn parse_mcp_request(
@@ -287,6 +320,28 @@ mod unix {
         use context_server::types::LATEST_PROTOCOL_VERSION;
 
         use super::*;
+
+        #[test]
+        fn herdr_label_selects_the_address_file() {
+            let metadata = json!({
+                "address": "t1",
+                "labels": { "zed.mcp_address": "/tmp/mized/address", "zed.thread": "x" },
+            });
+            assert_eq!(
+                parse_herdr_address_label(metadata.to_string().as_bytes()),
+                Some(PathBuf::from("/tmp/mized/address"))
+            );
+            let nested = json!({ "terminal": { "labels": { "zed.mcp_address": "/tmp/a" } } });
+            assert_eq!(
+                parse_herdr_address_label(nested.to_string().as_bytes()),
+                Some(PathBuf::from("/tmp/a"))
+            );
+            let unlabelled = json!({ "labels": { "zed.thread": "x" } });
+            assert_eq!(
+                parse_herdr_address_label(unlabelled.to_string().as_bytes()),
+                None
+            );
+        }
 
         #[test]
         fn address_file_selects_new_socket_after_restart() -> Result<()> {

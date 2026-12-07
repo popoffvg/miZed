@@ -218,11 +218,12 @@ pub(crate) async fn attach_program(
         }
         HerdrTerminalSource::Existing(existing) => {
             let address = terminal_address(existing)?;
-            verify_mcp_address(
-                address,
-                environment.get("MIZED_MCP_ADRESS").map(String::as_str),
-            )
-            .await?;
+            // The mized-mcp bridge in the terminal reads this label, so its agents follow the miZed that attached last.
+            if let Some(label) = mcp_address_label(environment)
+                && let Err(error) = desktop_command("hc", &["label", address, &label]).await
+            {
+                log::warn!("Could not route Herdr terminal {address} to this miZed: {error:#}");
+            }
             address.to_owned()
         }
         HerdrTerminalSource::New => {
@@ -330,9 +331,7 @@ async fn label_herdr_terminal(
 ) -> anyhow::Result<()> {
     let thread_label = format!("zed.thread={id}");
     let workspace_label = workspace_id.map(|id| format!("zed.workspace_id={}", i64::from(id)));
-    let address_label = environment
-        .get("MIZED_MCP_ADRESS")
-        .map(|address| format!("zed.mcp_address={address}"));
+    let address_label = mcp_address_label(environment);
     let mut labels = vec!["label", address, &thread_label];
     labels.extend(workspace_label.as_deref());
     labels.extend(address_label.as_deref());
@@ -340,54 +339,15 @@ async fn label_herdr_terminal(
     Ok(())
 }
 
-async fn verify_mcp_address(terminal: &str, mcp_address: Option<&str>) -> anyhow::Result<()> {
-    let reply = desktop_command("hc", &["get", terminal, "--json"]).await?;
-    let metadata: serde_json::Value = serde_json::from_slice(&reply)
-        .with_context(|| format!("Could not parse Herdr terminal {terminal} metadata"))?;
-    let address = metadata["labels"]["zed.mcp_address"].as_str();
-    verify_terminal_mcp_address(terminal, address, mcp_address)
-}
-
-fn verify_terminal_mcp_address(
-    terminal: &str,
-    address: Option<&str>,
-    mcp_address: Option<&str>,
-) -> anyhow::Result<()> {
-    if let Some(address) = address {
-        anyhow::ensure!(
-            Some(address) == mcp_address,
-            "Herdr terminal {terminal} uses a different miZed MCP address. Open a new terminal."
-        );
-    } else {
-        anyhow::ensure!(
-            mcp_address.is_none(),
-            "Herdr terminal {terminal} has no verified miZed MCP address. Open a new terminal."
-        );
-    }
-    Ok(())
+fn mcp_address_label(environment: &HashMap<String, String>) -> Option<String> {
+    environment
+        .get("MIZED_MCP_ADRESS")
+        .map(|address| format!("zed.mcp_address={address}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn terminal_accepts_its_mcp_address() {
-        let address = "/tmp/mized-address";
-        assert!(verify_terminal_mcp_address("t1", Some(address), Some(address)).is_ok());
-    }
-
-    #[test]
-    fn terminal_rejects_a_different_mcp_address() {
-        assert!(
-            verify_terminal_mcp_address("t1", Some("/tmp/first"), Some("/tmp/second")).is_err()
-        );
-    }
-
-    #[test]
-    fn unlabelled_terminal_rejects_a_custom_mcp_address() {
-        assert!(verify_terminal_mcp_address("t1", None, Some("/tmp/custom")).is_err());
-    }
 
     #[test]
     fn claude_triage_sets_status_after_completion() {

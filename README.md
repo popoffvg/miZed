@@ -118,7 +118,7 @@ Run `hc get "$HC_TERMINAL_ID" --json` in a new miZed Herdr terminal. Find the `z
 
 miZed starts its MCP server on Unix and writes the socket path to `$HOME/.mized-mcp-address`. Set `MIZED_MCP_ADDRESS_FILE` to an absolute path to use a different address file. If another instance uses the file, miZed uses a private temporary file. Set a separate address file for each instance to retain its address across restarts.
 
-New local terminals, including Herdr agent terminals, get `MIZED_MCP_ADRESS` with the address file path and `MIZED=1`. The bridge reads the file for each request. The default address file stays the same when miZed restarts. The socket path can change. The bridge uses this terminal value before any explicit address file argument. Open a new Herdr terminal if its address is different or miZed cannot verify it.
+New local terminals get `MIZED_MCP_ADRESS` with the address file path and `MIZED=1`. The bridge reads the file for each request. The default address file stays the same when miZed restarts. The socket path can change. The bridge uses this terminal value before any explicit address file argument. Each time miZed creates or attaches to a Herdr terminal, it sets the terminal's `zed.mcp_address` label to its address file. In a Herdr terminal, the bridge reads that label with `hc get "$HC_TERMINAL_ID" --json` for each request and uses it before `MIZED_MCP_ADRESS`, so agents talk to the miZed that attached to the terminal last.
 
 Build miZed and the MCP bridge from the checkout. Start miZed as usual.
 

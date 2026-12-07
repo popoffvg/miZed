@@ -87,20 +87,10 @@ fn address_file_can_reuse_a_stale_socket_path() -> anyhow::Result<()> {
 }
 
 #[test]
-fn terminals_of_the_default_address_get_no_address_variable() {
-    let default_address = Path::new("/home/user/.mized-mcp-address");
+fn terminals_get_the_address_variable() {
+    let address = Path::new("/tmp/mized-mcp-address-1/address");
 
-    let environment = super::terminal_mcp_environment(default_address, Some(default_address));
-
-    assert_eq!(environment, vec![("MIZED".to_owned(), "1".to_owned())]);
-}
-
-#[test]
-fn terminals_of_a_temporary_address_get_the_address_variable() {
-    let default_address = Path::new("/home/user/.mized-mcp-address");
-    let temporary_address = Path::new("/tmp/mized-mcp-address-1/address");
-
-    let environment = super::terminal_mcp_environment(temporary_address, Some(default_address));
+    let environment = super::terminal_mcp_environment(address);
 
     assert_eq!(
         environment,

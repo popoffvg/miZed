@@ -139,29 +139,22 @@ async fn start_mcp_server(address_file: &Path, cx: &mut gpui::AsyncApp) -> Resul
 }
 
 fn set_terminal_mcp_address(address_file: &Path, cx: &mut App) {
-    let default_address_file = default_mcp_address_file()
-        .inspect_err(|error| log::warn!("{error:#}"))
-        .ok();
-    let environment = terminal_mcp_environment(address_file, default_address_file.as_deref());
+    let environment = terminal_mcp_environment(address_file);
     cx.set_global(terminal::LocalTerminalEnvironment(
         environment.into_iter().collect(),
     ));
 }
 
-/// A terminal without `MIZED_MCP_ADRESS` reads the default address file, and a Herdr
-/// terminal without an address label belongs to the miZed that holds that file.
-fn terminal_mcp_environment(
-    address_file: &Path,
-    default_address_file: Option<&Path>,
-) -> Vec<(String, String)> {
-    let mut environment = vec![("MIZED".to_owned(), "1".to_owned())];
-    if Some(address_file) != default_address_file {
-        environment.push((
+/// Herdr terminals also get a `zed.mcp_address` label with this path, which the bridge prefers,
+/// so a miZed that attaches to a terminal later can take over its route.
+fn terminal_mcp_environment(address_file: &Path) -> Vec<(String, String)> {
+    vec![
+        ("MIZED".to_owned(), "1".to_owned()),
+        (
             "MIZED_MCP_ADRESS".to_owned(),
             address_file.to_string_lossy().into_owned(),
-        ));
-    }
-    environment
+        ),
+    ]
 }
 
 fn reserve_mcp_address() -> Result<McpAddressReservation> {
