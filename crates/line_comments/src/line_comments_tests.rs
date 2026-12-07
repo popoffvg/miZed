@@ -454,10 +454,9 @@ async fn test_comment_icon_toggles_and_its_menu_edits(cx: &mut TestAppContext) {
     let position = icon(&mut cx, "done-line-comment");
     cx.simulate_click(position, Default::default());
     cx.run_until_parked();
-    assert!(
-        stored_comments(&fs, &store_path).await["files"][FILE][0]
-            .get("done")
-            .is_none()
+    assert_eq!(
+        stored_comments(&fs, &store_path).await["files"][FILE][0]["done"],
+        false
     );
     assert!(editor_content_with_blocks(&editor, &mut cx).contains("§ rename"));
 
@@ -707,10 +706,9 @@ async fn test_prompt_writes_changes_and_deletes_a_comment(cx: &mut TestAppContex
         })
         .await
         .unwrap();
-    assert!(
-        stored_comments(&fs, &store_path).await["files"][FILE][0]
-            .get("done")
-            .is_none()
+    assert_eq!(
+        stored_comments(&fs, &store_path).await["files"][FILE][0]["done"],
+        false
     );
 
     cx.dispatch_action(OpenLineComment);
