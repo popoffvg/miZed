@@ -250,12 +250,15 @@ async fn test_mcp_deletes_the_newest_comment_on_a_line(cx: &mut TestAppContext) 
         .unwrap();
     let mut async_cx = cx.to_async();
     let location = json!({ "path": "/project/file.txt", "line": 1, "store": "review" });
-    let mut added = Vec::new();
-    for text in ["First", "Follow up"] {
-        let mut input = location.clone();
-        input["text"] = json!(text);
-        added.push(call(AddComment, input, &mut async_cx).await);
-    }
+    let mut input = location.clone();
+    input["text"] = json!("First");
+    call(AddComment, input, &mut async_cx).await;
+    let mut input = location.clone();
+    input["done"] = json!(true);
+    let first = call(EditComment, input, &mut async_cx).await;
+    let mut input = location.clone();
+    input["text"] = json!("Follow up");
+    let added = [first, call(AddComment, input, &mut async_cx).await];
 
     assert_eq!(
         call(DeleteComment, location.clone(), &mut async_cx).await,
