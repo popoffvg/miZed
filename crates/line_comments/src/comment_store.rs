@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::Context as _;
 use collections::HashMap;
-use fs::Fs;
+use fs::{Fs, RemoveOptions};
 use futures::{StreamExt as _, channel::oneshot};
 use gpui::{App, AppContext as _, Context, Entity, Global, Task, TaskExt as _, WeakEntity};
 use serde::{Deserialize, Serialize};
@@ -60,6 +60,7 @@ enum CommentChange {
     Clear {
         path: Option<String>,
     },
+    DeleteStoreFile,
 }
 
 #[derive(Default)]
@@ -405,6 +406,11 @@ impl CommentStore {
         )
     }
 
+    /// Runs in the save queue, so a save sent before it cannot write the file again.
+    pub fn delete_store_file(&mut self, cx: &mut Context<Self>) -> Task<anyhow::Result<()>> {
+        self.save(CommentChange::DeleteStoreFile, |_| Ok(()), cx)
+    }
+
     pub(crate) fn save_comment_change(
         &mut self,
         path: &str,
@@ -586,6 +592,17 @@ async fn write_comment_change(
                 store.files.clear();
                 cleared
             };
+        }
+        CommentChange::DeleteStoreFile => {
+            let options = RemoveOptions {
+                recursive: false,
+                ignore_if_not_exists: true,
+            };
+            fs.remove_file(path, options)
+                .await
+                .with_context(|| format!("Delete the line comment store {}", path.display()))?;
+            store.files.clear();
+            return Ok((store, result));
         }
     }
     if store.files == previous_store.files {

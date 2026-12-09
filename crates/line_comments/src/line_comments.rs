@@ -57,6 +57,8 @@ actions!(
         SelectLineCommentStore,
         /// Asks for confirmation, then removes every comment from the store for new line comments.
         ClearLineCommentStore,
+        /// Asks for confirmation, then deletes the store for new line comments and selects the default store.
+        DeleteLineCommentStore,
     ]
 );
 
@@ -68,6 +70,7 @@ pub fn init(cx: &mut App) {
         workspace.register_action(line_comment_picker::list_line_comments);
         workspace.register_action(comment_store_picker::select_line_comment_store);
         workspace.register_action(clear_line_comment_store);
+        workspace.register_action(delete_line_comment_store);
         workspace.register_action(line_comment_panel::toggle_line_comments_panel);
         let project_id = workspace.project().entity_id();
         let workspace_id = cx.entity_id();
@@ -601,15 +604,15 @@ fn clear_line_comment_store(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let Some(selection) = connected_comment_store_selection(workspace, cx) else {
+    let Some(WriteStore {
+        name: store_name,
+        store,
+        comment_count,
+        ..
+    }) = write_store(workspace, cx)
+    else {
         return;
     };
-    let options = selection.read(cx);
-    let store_name = options.write_store_name().clone();
-    let Some(store) = options.comment_store(&store_name).cloned() else {
-        return;
-    };
-    let comment_count = store.read(cx).all_comments().count();
     let answer = window.prompt(
         gpui::PromptLevel::Warning,
         &format!("Clear {comment_count} line comments from the store {store_name}?"),
@@ -627,6 +630,71 @@ fn clear_line_comment_store(
             .map(drop)
     });
     task.detach_and_notify_err(cx.weak_entity(), window, cx);
+}
+
+fn delete_line_comment_store(
+    workspace: &mut Workspace,
+    _: &DeleteLineCommentStore,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(WriteStore {
+        selection,
+        name: store_name,
+        store,
+        comment_count,
+    }) = write_store(workspace, cx)
+    else {
+        return;
+    };
+    let default_store = CommentStoreName::default();
+    if store_name == default_store {
+        let refusal: Task<Result<()>> = Task::ready(Err(anyhow::anyhow!(
+            "The default line comment store cannot be deleted. Clear it, or select a named store to delete."
+        )));
+        refusal.detach_and_notify_err(cx.weak_entity(), window, cx);
+        return;
+    }
+    let answer = window.prompt(
+        gpui::PromptLevel::Warning,
+        &format!("Delete the store {store_name} with its {comment_count} line comments?"),
+        Some("New line comments go to the default store. You cannot undo this."),
+        &["Delete", "Cancel"],
+        cx,
+    );
+    let task = cx.spawn(async move |_, cx| {
+        if answer.await? != 0 {
+            return Ok(());
+        }
+        store
+            .update(cx, |store, cx| store.delete_store_file(cx))
+            .await?;
+        selection.update(cx, |options, cx| options.set_write_store(default_store, cx));
+        anyhow::Ok(())
+    });
+    task.detach_and_notify_err(cx.weak_entity(), window, cx);
+}
+
+/// The store for new line comments of a local workspace, with its comment count.
+struct WriteStore {
+    selection: Entity<WorkspaceCommentOptions>,
+    name: CommentStoreName,
+    store: Entity<CommentStore>,
+    comment_count: usize,
+}
+
+fn write_store(workspace: &mut Workspace, cx: &mut Context<Workspace>) -> Option<WriteStore> {
+    let selection = connected_comment_store_selection(workspace, cx)?;
+    let options = selection.read(cx);
+    let name = options.write_store_name().clone();
+    let store = options.comment_store(&name).cloned()?;
+    let comment_count = store.read(cx).all_comments().count();
+    Some(WriteStore {
+        selection,
+        name,
+        store,
+        comment_count,
+    })
 }
 
 fn diff_comment_target(

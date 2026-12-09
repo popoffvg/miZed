@@ -22,8 +22,8 @@ use util::path;
 use workspace::MultiWorkspace;
 
 use crate::{
-    Author, ClearLineCommentStore, CommentStoreName, FoldLineComment, LineComment, ListLineComments, OpenLineComment,
-    SelectLineCommentStore, UnfoldLineComment,
+    Author, ClearLineCommentStore, CommentStoreName, DeleteLineCommentStore, FoldLineComment,
+    LineComment, ListLineComments, OpenLineComment, SelectLineCommentStore, UnfoldLineComment,
     comment_store::{CommentStatus, STORE_VERSION},
     comment_store_path::line_comment_store_path,
 };
@@ -897,5 +897,80 @@ async fn test_cancelled_clear_keeps_the_comments(cx: &mut TestAppContext) {
     cx.simulate_prompt_answer("Cancel");
     cx.run_until_parked();
 
+    assert_eq!(stored_comments(&fs, &store_path).await, original);
+}
+
+/// Opens `FILE` with a saved `review` store, selects that store for new comments, and returns
+/// the path of the `review` store.
+async fn open_file_with_review_store(
+    cx: &mut TestAppContext,
+) -> (
+    Arc<FakeFs>,
+    Entity<crate::WorkspaceCommentOptions>,
+    PathBuf,
+    VisualTestContext,
+) {
+    let (fs, editor, default_path, mut cx) = open_file(FILE, None, cx).await;
+    let review_path = default_path.with_extension("").join("store-review.json");
+    fs.atomic_write(
+        review_path.clone(),
+        store_text(json!([{ "line": 1, "text": "review" }])),
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+    let options = editor.read_with(&cx, |editor, cx| {
+        crate::comment_store_selection(editor.project().unwrap(), cx).unwrap()
+    });
+    options.update(&mut cx, |options, cx| {
+        options.set_write_store("review".parse().unwrap(), cx)
+    });
+    cx.run_until_parked();
+    (fs, options, review_path, cx)
+}
+
+#[gpui::test]
+async fn test_confirmed_delete_removes_the_store_and_selects_the_default(cx: &mut TestAppContext) {
+    let (fs, options, review_path, mut cx) = open_file_with_review_store(cx).await;
+
+    cx.dispatch_action(DeleteLineCommentStore);
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Delete");
+    cx.run_until_parked();
+
+    assert!(!fs.is_file(&review_path).await);
+    options.read_with(&cx, |options, _| {
+        assert_eq!(options.write_store_name(), &CommentStoreName::default());
+        let review = "review".parse().unwrap();
+        assert!(options.comment_store(&review).is_none());
+    });
+}
+
+#[gpui::test]
+async fn test_cancelled_delete_keeps_the_store(cx: &mut TestAppContext) {
+    let (fs, options, review_path, mut cx) = open_file_with_review_store(cx).await;
+    let original = stored_comments(&fs, &review_path).await;
+
+    cx.dispatch_action(DeleteLineCommentStore);
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+
+    assert_eq!(stored_comments(&fs, &review_path).await, original);
+    options.read_with(&cx, |options, _| {
+        assert_eq!(options.write_store_name().to_string(), "review");
+    });
+}
+
+#[gpui::test]
+async fn test_delete_refuses_the_default_store(cx: &mut TestAppContext) {
+    let (fs, _editor, store_path, mut cx) =
+        open_file(FILE, Some(json!([{ "line": 1, "text": "review" }])), cx).await;
+    let original = stored_comments(&fs, &store_path).await;
+
+    cx.dispatch_action(DeleteLineCommentStore);
+    cx.run_until_parked();
+
+    assert!(!cx.has_pending_prompt());
     assert_eq!(stored_comments(&fs, &store_path).await, original);
 }
