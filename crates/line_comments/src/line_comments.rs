@@ -262,7 +262,7 @@ fn register_editor(editor: &mut Editor, cx: &mut Context<Editor>) {
             |editor, _, event, cx| match event {
                 multi_buffer::Event::BufferRangesUpdated { .. }
                 | multi_buffer::Event::BuffersRemoved { .. }
-                | multi_buffer::Event::FileHandleChanged
+                | multi_buffer::Event::FileHandleChanged(_)
                 | multi_buffer::Event::Edited { .. } => show_comments(editor, cx),
                 _ => {}
             },
