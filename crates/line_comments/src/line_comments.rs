@@ -406,6 +406,7 @@ fn show_comments(editor: &mut Editor, cx: &mut Context<Editor>) {
         return;
     };
     let show_done = options.shows_done_comments();
+    let editor_id = cx.entity_id();
     let workspace = editor
         .workspace()
         .map(|workspace| workspace.downgrade())
@@ -433,7 +434,7 @@ fn show_comments(editor: &mut Editor, cx: &mut Context<Editor>) {
                 workspace
                     .read(cx)
                     .items_of_type::<CommitView>(cx)
-                    .find_map(|view| view.read(cx).working_tree_path(buffer, cx))
+                    .find_map(|view| view.read(cx).working_tree_path(editor_id, buffer, cx))
             });
         let Some(abs_path) = abs_path else {
             continue;
@@ -734,7 +735,7 @@ fn diff_comment_target(
     let (path, revision) = if let Some(commit) = workspace.active_item_as::<CommitView>(cx) {
         let commit = commit.read(cx);
         let path = commit
-            .working_tree_path(document, cx)
+            .working_tree_path(rhs.entity_id(), document, cx)
             .context("The commit diff has no working tree path")?;
         let revision = if source.remote_id() == rhs_id
             && !matches!(file.disk_state(), DiskState::Historic { was_deleted: true })

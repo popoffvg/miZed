@@ -219,17 +219,21 @@ impl CommitView {
         &self.repository
     }
 
-    pub fn working_tree_path(&self, buffer: &Buffer, cx: &App) -> Option<PathBuf> {
-        let buffer_id = buffer.remote_id();
-        self.multibuffer.read(cx).buffer(buffer_id).or_else(|| {
-            self.editor
-                .read(cx)
-                .lhs_editor()?
-                .read(cx)
-                .buffer()
-                .read(cx)
-                .buffer(buffer_id)
-        })?;
+    /// Takes an editor id, not an editor, because the caller can be inside an update of that editor.
+    pub fn working_tree_path(
+        &self,
+        editor_id: gpui::EntityId,
+        buffer: &Buffer,
+        cx: &App,
+    ) -> Option<PathBuf> {
+        let diff_editor = self.editor.read(cx);
+        let owns_editor = diff_editor.rhs_editor().entity_id() == editor_id
+            || diff_editor
+                .lhs_editor()
+                .is_some_and(|lhs_editor| lhs_editor.entity_id() == editor_id);
+        if !owns_editor {
+            return None;
+        }
         let file = buffer.file()?;
         Some(
             self.repository
@@ -1811,6 +1815,56 @@ mod tests {
             assert!(!commit_view.message_expanded);
             assert_eq!(folded_files(commit_view, cx), 0);
         });
+    }
+
+    #[gpui::test]
+    async fn test_working_tree_path_reads_inside_an_update_of_the_old_side_editor(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (commit_view, cx) = open_test_commit_view(None, cx).await;
+        let (lhs_editor, rhs_editor) = commit_view.read_with(cx, |commit_view, cx| {
+            let diff_editor = commit_view.editor.read(cx);
+            (
+                diff_editor
+                    .lhs_editor()
+                    .cloned()
+                    .expect("the commit view must open in split mode"),
+                diff_editor.rhs_editor().clone(),
+            )
+        });
+        let rhs_buffers = rhs_editor.read_with(cx, |rhs_editor, cx| {
+            rhs_editor.buffer().read(cx).all_buffers()
+        });
+
+        let paths = lhs_editor.update(cx, |lhs_editor, cx| {
+            let lhs_id = cx.entity_id();
+            let lhs_paths = lhs_editor
+                .buffer()
+                .read(cx)
+                .all_buffers()
+                .iter()
+                .filter_map(|buffer| {
+                    commit_view
+                        .read(cx)
+                        .working_tree_path(lhs_id, buffer.read(cx), cx)
+                })
+                .count();
+            assert_eq!(lhs_paths, 0, "old-side buffers have no working tree file");
+            rhs_buffers
+                .iter()
+                .filter_map(|buffer| {
+                    commit_view.read(cx).working_tree_path(
+                        rhs_editor.entity_id(),
+                        buffer.read(cx),
+                        cx,
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().all(|path| path.starts_with(path!("/project"))));
     }
 
     #[gpui::test]
